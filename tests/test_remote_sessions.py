@@ -10,6 +10,7 @@ import remote_sessions
 class Ops:
     def __init__(self) -> None:
         self.launched: list[str | None] = []
+        self.backgrounds: list[bool | None] = []
         self.submitted: list[tuple[str, str]] = []
         self.watched: list[str] = []
         self.keys: list[tuple[str, str]] = []
@@ -29,8 +30,9 @@ class Ops:
     def list_history(self):
         return [{"session_id": "old1", "title": "old", "cwd": r"C:\work", "updates_path": r"C:\secret\old.jsonl"}]
 
-    def launch(self, session_id):
+    def launch(self, session_id, background=None):
         self.launched.append(session_id)
+        self.backgrounds.append(background)
 
     def submit(self, session_id, text):
         self.submitted.append((session_id, text))
@@ -82,6 +84,35 @@ def test_family_peer_can_list_open_resume_and_watch_without_a_command():
         assert ops.submitted == [("abc123", "hello\nthere")]
         assert ops.watched == ["abc123"]
         assert rejected["ok"] is True
+    finally:
+        stop.set()
+        server.close()
+
+
+def test_a_raw_watch_does_not_stream():
+    import json
+    import socket
+
+    ops = Ops()
+    server, port, stop = _server({"127.0.0.1"}, ops)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(
+                json.dumps({"action": "watch", "session_id": "abc123", "text": "png"}).encode()
+                + b"\n"
+            )
+            raw = sock.recv(1024)
+        body = json.loads(raw.decode().splitlines()[0])
+        assert body["ok"] is False
+        assert body["reason"] == "update-required"
+        assert ops.watched == []
+        for offered in ("", "png"):
+            try:
+                remote_sessions.remote_mirror_settings(offered)
+            except ValueError as exc:
+                assert str(exc) == "raw picture refused"
+            else:
+                raise AssertionError("raw picture continued")
     finally:
         stop.set()
         server.close()
@@ -175,6 +206,20 @@ def test_attach_shows_a_cached_answer_and_does_not_wait():
         remote_sessions.ask_device = original
         remote_sessions._cache.clear()
         remote_sessions._inflight.clear()
+
+
+def test_a_failed_refresh_keeps_the_recent_session_list():
+    remote_sessions._cache.clear()
+    remote_sessions._inflight.clear()
+    remote_sessions._remember(
+        "100.1.1.1",
+        {"ok": True, "sessions": [{"session_id": "abc123", "title": "t", "cwd": "c"}], "history": []},
+    )
+    remote_sessions._remember("100.1.1.1", {"ok": False, "reason": "TimeoutError"})
+    cached = remote_sessions._cache["100.1.1.1"][1]
+    assert cached["ok"] is True
+    assert cached["sessions"][0]["session_id"] == "abc123"
+    remote_sessions._cache.clear()
 
 
 def test_second_enter_is_a_key_and_an_unknown_key_is_rejected():
@@ -307,11 +352,19 @@ def test_a_buffered_remote_frame_is_skipped_for_the_newest():
     )
 
     assert MIRROR_INTERVAL_S == 0.2
-    assert REMOTE_MIRROR_INTERVAL_S == 0.1
-    assert remote_sessions.remote_mirror_settings("") == (MIRROR_INTERVAL_S, False)
-    assert remote_sessions.remote_mirror_settings("png") == (MIRROR_INTERVAL_S, False)
+    assert REMOTE_MIRROR_INTERVAL_S == 0.033
     assert remote_sessions.remote_mirror_settings("png2") == (REMOTE_MIRROR_INTERVAL_S, True)
-    assert REMOTE_POLL_MS == 100
+    assert REMOTE_POLL_MS == 33
+    from sessions_live import _rgb_from_dib
+
+    raw = bytes(
+        [
+            1, 2, 3, 255, 4, 5, 6, 255,
+            7, 8, 9, 255, 10, 11, 12, 255,
+        ]
+    )
+    rgb = _rgb_from_dib(raw, 2, 2)
+    assert rgb == bytes((9, 8, 7, 12, 11, 10, 3, 2, 1, 6, 5, 4))
     width, height = 800, 40
     body = b"\x1c\x1c\x1c" * (width * height)
     original = f"P6\n{width} {height}\n255\n".encode("ascii") + body
@@ -344,3 +397,133 @@ def test_a_buffered_remote_frame_is_skipped_for_the_newest():
     pop = SessionPopout.__new__(SessionPopout)
     pop._remote_ip = "100.75.223.22"
     assert pop._latest_buffered_frame(Stream(), b"old") == newest
+
+
+def test_a_closed_session_picture_is_not_retried():
+    from sessions_live import _remote_failure_is_final
+
+    assert _remote_failure_is_final("that session is not open") is True
+    assert _remote_failure_is_final("blocked") is True
+    assert _remote_failure_is_final("the picture stream ended") is False
+
+
+def test_a_blocked_device_cannot_do_remote_work(tmp_path, monkeypatch):
+    import json
+    import socket
+
+    import remote_access
+
+    monkeypatch.setattr(remote_access, "access_path", lambda: tmp_path / "remote-access.json")
+    remote_access.set_remote_blocked("other@pc", True)
+    ops = Ops()
+    server, port, stop = _server({"127.0.0.1"}, ops)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(json.dumps({"action": "list", "device_id": "other@pc"}).encode() + b"\n")
+            raw = sock.recv(1024)
+        assert json.loads(raw.decode().splitlines()[0])["reason"] == "blocked"
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(json.dumps({"action": "update", "device_id": "other@pc"}).encode() + b"\n")
+            raw = sock.recv(1024)
+        assert json.loads(raw.decode().splitlines()[0])["reason"] != "blocked"
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(json.dumps({"action": "list", "device_id": "irika@desktop-aqoetjb"}).encode() + b"\n")
+            raw = sock.recv(4096)
+        assert json.loads(raw.decode().splitlines()[0])["ok"] is True
+    finally:
+        stop.set()
+        server.close()
+
+
+def test_a_port_check_is_not_rejected_keys():
+    import socket
+
+    ops = Ops()
+    server, port, stop = _server({"127.0.0.1"}, ops)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.settimeout(1)
+            try:
+                data = sock.recv(200)
+            except (TimeoutError, OSError):
+                data = b""
+        assert b"rejected" not in data
+    finally:
+        stop.set()
+        server.close()
+
+
+def test_a_missing_session_id_is_a_failure():
+    class Empty:
+        def launch(self, session_id, background=None):
+            return ""
+
+    server, port, stop = _server({"127.0.0.1"}, Empty())
+    try:
+        opened = remote_sessions.ask_device("127.0.0.1", "new-session", port=port)
+        assert opened["ok"] is False
+        assert opened["reason"] == "the session id was not ready"
+    finally:
+        stop.set()
+        server.close()
+
+
+def test_one_remote_task_rejects_a_newline():
+    result = remote_sessions.run_remote_task("127.0.0.1", "one\ntwo")
+    assert result["ok"] is False
+    assert result["reason"] == "a remote task is one line"
+
+
+def test_a_capture_that_ends_still_has_a_text_picture(monkeypatch):
+    import io
+
+    import sessions_live
+
+    class Proc:
+        stdout = io.BytesIO(b"")
+
+        def poll(self):
+            return 0
+
+        def kill(self):
+            return None
+
+    sessions_live._pump_capture(Proc(), 0.1)
+    frames: list[bytes] = []
+    monkeypatch.setattr(sessions_live, "_write_mirror", frames.append)
+    monkeypatch.setattr(sessions_live, "console_screen_text", lambda pid, timeout=3: "hello from the session")
+    assert sessions_live._write_text_picture(1, 0, True) is True
+    assert frames[0][4:].startswith(b"\x89PNG")
+
+
+def test_a_plain_picture_is_visible_without_the_image_library():
+    from sessions_live import _opening_frame, _plain_ppm, _ppm_is_blank
+
+    plain = _plain_ppm()
+    assert plain.startswith(b"P6\n")
+    assert _ppm_is_blank(plain) is False
+    opened = _opening_frame(True)
+    assert opened.startswith(b"\x89PNG") or opened.startswith(b"P6\n")
+    assert _ppm_is_blank(opened) is False
+
+
+def test_a_session_without_a_window_still_has_a_picture():
+    from sessions_live import _ppm_is_blank, frame_from_text
+
+    frame = frame_from_text("Grok is ready.", compress=True)
+    assert frame.startswith(b"\x89PNG")
+    assert _ppm_is_blank(frame) is False
+
+
+def test_a_listener_is_stale_when_its_program_is_newer(tmp_path, monkeypatch):
+    import remote_sessions
+
+    folder = tmp_path / "silvia-dashboard"
+    folder.mkdir()
+    (folder / "remote_sessions.py").write_text("new", encoding="utf-8")
+    (folder / "sessions_live.py").write_text("new", encoding="utf-8")
+    monkeypatch.setattr(remote_sessions, "__file__", str(folder / "remote_sessions.py"))
+    monkeypatch.setattr(remote_sessions, "_process_start_epoch", lambda pid: 1.0)
+    assert remote_sessions.listener_sources_are_newer(99) is True
+    monkeypatch.setattr(remote_sessions, "_process_start_epoch", lambda pid: 9_000_000_000.0)
+    assert remote_sessions.listener_sources_are_newer(99) is False

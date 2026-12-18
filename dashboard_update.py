@@ -29,8 +29,17 @@ CHECK_INTERVAL_MS = 30_000
 PUBLISHER_HOST = "DESKTOP-AQOETJB"
 PUBLISHER_HOME = Path(r"C:\Users\Irika\.grok")
 PROTECTED = {"documents", "downloads", "pictures", "videos"}
-SKIP_PARTS = {"__pycache__", ".pytest_cache", "state", "imagine-drafts"}
-SKIP_NAMES = {"update-source.json", "update-applied.json", "auth.json"}
+SKIP_PARTS = {"__pycache__", ".pytest_cache", "state", "imagine-drafts", "file-share"}
+SKIP_NAMES = {
+    "update-source.json",
+    "update-applied.json",
+    "auth.json",
+    "remote-access.json",
+    "windows-login.json",
+    "projects.json",
+    "device-nickname.json",
+    "device-nicknames-local.json",
+}
 
 
 def is_publisher() -> bool:

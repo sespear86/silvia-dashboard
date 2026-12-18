@@ -44,6 +44,9 @@ PAGES: tuple[dict[str, str], ...] = (
     {"id": "task-view", "title": "Task view", "kind": "task-view"},
     {"id": "sessions", "title": "Sessions", "kind": "sessions"},
     {"id": "commands", "title": "Commands", "kind": "commands"},
+    {"id": "family-pack", "title": "Family Pack", "kind": "family-pack"},
+    {"id": "files", "title": "Files", "kind": "files"},
+    {"id": "projects", "title": "Projects", "kind": "projects"},
 )
 
 REGION_OFFSET = {
@@ -80,6 +83,46 @@ def page_list() -> list[dict[str, str]]:
 
 def page_ids() -> list[str]:
     return [p["id"] for p in PAGES]
+
+
+PUBLISHER_HOST = "DESKTOP-AQOETJB"
+
+# Release devices hide these titles. The page title is "Task view".
+RELEASE_HIDDEN_TITLES = frozenset(
+    {
+        "Overview",
+        "Butler & Hosting",
+        "Memory",
+        "Catalog",
+        "Orchestrator",
+        "Live diagrams",
+        "Task view",
+        "Commands",
+    }
+)
+
+
+def installer_required_page_ids() -> frozenset[str]:
+    """Pages a tool the installer ships cannot run without.
+
+    The installer ships Tailscale, RustDesk, MemPalace, the dashboard, the
+    launchers, the Grok Build TUI, and Grok Bot. None of those tools read a
+    hidden page in order to run.
+    """
+    return frozenset()
+
+
+def pages_for_host(hostname: str) -> list[dict[str, str]]:
+    """Alpha keeps every section on the publisher. Every other host is release."""
+    host = str(hostname or "").strip().upper()
+    if host == PUBLISHER_HOST:
+        return page_list()
+    required = installer_required_page_ids()
+    return [
+        dict(page)
+        for page in PAGES
+        if page["id"] in required or page["title"] not in RELEASE_HIDDEN_TITLES
+    ]
 
 
 def switch_page(state: dict[str, Any], page_id: str) -> dict[str, Any]:
@@ -163,7 +206,7 @@ def _entity(
     }
 
 
-def build_world(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_world(snapshot: dict[str, Any] | None = None, hostname: str | None = None) -> dict[str, Any]:
     """Build pages + inspectable game entities from a representative snapshot."""
     snap = snapshot if isinstance(snapshot, dict) else {}
     resources = [r for r in (snap.get("resources") or []) if isinstance(r, dict) and r.get("id")]
@@ -261,13 +304,18 @@ def build_world(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
     labels = [{"id": e["id"], "name": e.get("name"), "role": e.get("role"), "kind": e.get("kind")} for e in entities]
     systems = overview_systems()
 
+    import socket
+
+    host = socket.gethostname() if hostname is None else hostname
+    visible_pages = pages_for_host(host)
+    opening = visible_pages[0] if visible_pages else {"id": "overview", "title": "Overview", "kind": "game"}
     state = {
         "ok": True,
         "redirect": False,
-        "pages": page_list(),
-        "page": "overview",
-        "page_title": "Overview",
-        "page_kind": "game",
+        "pages": visible_pages,
+        "page": opening["id"],
+        "page_title": opening["title"],
+        "page_kind": opening["kind"],
         "entities": entities,
         "entity_ids": [e["id"] for e in entities],
         "regions": list(REGION_OFFSET),

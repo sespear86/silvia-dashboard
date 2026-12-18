@@ -20,7 +20,18 @@ def _pythonw() -> Path:
 def launch_command() -> str:
     """pythonw, no console, hidden in the tray until the icon is opened."""
     script = Path(__file__).resolve().parent / "__main__.py"
-    return f'"{_pythonw()}" "{script}" launch'
+    return f'"{_pythonw()}" "{script}" launch --tray'
+
+
+def keep_tray_boot() -> bool:
+    """If start at boot is already on, make that logon open the tray icon.
+
+    A computer with the switch off is left off. This does not turn the switch on.
+    """
+    if not enabled():
+        return False
+    set_enabled(True)
+    return True
 
 
 def enabled() -> bool:

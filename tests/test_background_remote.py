@@ -17,6 +17,7 @@ import sessions_live
 class Ops:
     def __init__(self) -> None:
         self.launched: list[str | None] = []
+        self.backgrounds: list[bool | None] = []
         self.submitted: list[tuple[str, str]] = []
         self.watched: list[str] = []
         self.keys: list[tuple[str, str]] = []
@@ -27,8 +28,9 @@ class Ops:
     def list_history(self):
         return [{"session_id": "old1", "title": "old", "cwd": r"C:\work"}]
 
-    def launch(self, session_id):
+    def launch(self, session_id, background=None):
         self.launched.append(session_id)
+        self.backgrounds.append(background)
 
     def submit(self, session_id, text):
         self.submitted.append((session_id, text))
@@ -120,6 +122,23 @@ def test_toggle_off_peer_launch_uses_the_visible_path(monkeypatch, tmp_path: Pat
     remote_sessions.LiveOps().launch("sess2")
     assert recorded["background"] is False
     assert '-ResumeSession "sess2"' in recorded["parameters"]
+
+
+def test_the_peer_background_choice_is_the_text_field(monkeypatch, tmp_path: Path):
+    settings = tmp_path / "session-settings.json"
+    monkeypatch.setattr(sessions_live, "session_settings_path", lambda grok_home=None: settings)
+    ops = Ops()
+    server, port, stop = remote_sessions.start_test_server({"127.0.0.1"}, ops)
+    try:
+        opened = remote_sessions.ask_device("127.0.0.1", "new-session", text="background", port=port)
+        assert opened["ok"] is True
+        assert ops.backgrounds == [True]
+        resumed = remote_sessions.ask_device("127.0.0.1", "resume", session_id="abc123", text="visible", port=port)
+        assert resumed["ok"] is True
+        assert ops.backgrounds == [True, False]
+    finally:
+        stop.set()
+        server.close()
 
 
 def test_a_peer_cannot_send_a_background_flag(monkeypatch, tmp_path: Path):

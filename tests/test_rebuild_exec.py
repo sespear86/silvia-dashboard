@@ -212,14 +212,23 @@ def test_overview_model_and_drawing_are_two_surfaces():
     assert counts["PanedWindow"] >= 1
 
 
+def test_watch_follows_the_pi_when_this_computer_has_no_orchestrator_file():
+    from live import watch_probe
+
+    assert watch_probe(True, {"ok": False}, "orch")["ok"] is True
+    assert watch_probe(False, {"ok": True}, "orch")["ok"] is True
+    assert watch_probe(False, {"skipped": True}, "orch")["ok"] is None
+    assert watch_probe(False, {"ok": False}, "orch")["ok"] is False
+
+
 def test_butler_and_voice_health_stay_off_path_presence():
     from live import load_probes
 
     probes = load_probes(http=False)
-    assert probes["pi.lan"]["url"] == "http://192.168.1.235:8870/"
+    assert probes["pi.lan"]["url"] == "http://100.83.70.107:8870/"
     assert probes["pi.lan"]["label"] == "Source presence"
-    assert probes["silvia.butler"]["url"] == "http://192.168.1.235:8880/healthz"
-    assert probes["silvia.voice"]["url"] == "http://192.168.1.235:8000/api/health"
+    assert probes["silvia.butler"]["url"] == "http://100.83.70.107:8880/healthz"
+    assert probes["silvia.voice"]["url"] == "http://100.83.70.107:8000/api/health"
     assert len({probes["pi.lan"]["url"], probes["silvia.butler"]["url"], probes["silvia.voice"]["url"]}) == 3
     assert probes["pi.lan"]["skipped"] is True
     mem = next(row for row in INVENTORY if row["id"] == "mempalace")
@@ -242,7 +251,7 @@ def test_health_is_separate_from_path_presence_and_pages_keep_systems():
             "probes": {
                 "mempalace.hub": {"ok": False, "url": "http://127.0.0.1:8765/healthz"},
                 "grok.bot": {"ok": None, "skipped": True},
-                "pi.lan": {"ok": None, "skipped": True, "url": "http://192.168.1.235:8870/"},
+                "pi.lan": {"ok": None, "skipped": True, "url": "http://100.83.70.107:8870/"},
                 "orchestrator": {"ok": False, "path": orch_spec["path"] + r"\__main__.py"},
             },
             "usage": {"subscription_tier": "SuperGrok Heavy", "credit_usage_percent": 12, "remaining_percent": 88},

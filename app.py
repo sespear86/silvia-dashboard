@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -94,9 +95,14 @@ class SilviaDashboard(tk.Tk):
         self._sessions_section: str | None = None
         self._pending_session: dict[str, Any] | None = None
         self._systems_mtime = self._systems_file_mtime()
+        self._family_checks = {}
         self.render()
         self._schedule_auto_refresh()
         self._schedule_update_check(1200)
+        self._family_refresh_checks()
+        self._keep_session_listener()
+        self._schedule_project_sync(2000)
+        self._schedule_stack_health(1500)
 
     def _pal(self) -> dict[str, Any]:
         return paint_tokens(self.world.get("scheme") or DEFAULT_SCHEME)
@@ -184,6 +190,20 @@ class SilviaDashboard(tk.Tk):
             font=("Segoe UI", 10),
         )
         self.boot_btn.pack(side="right", padx=(0, 8))
+        self.debug_btn = tk.Button(
+            self.header,
+            text="Debug",
+            command=self._toggle_debug,
+            bg=chrome,
+            fg=text,
+            activebackground=chrome,
+            activeforeground=pal["accent"],
+            relief="flat",
+            padx=12,
+            pady=4,
+            font=("Segoe UI", 10),
+        )
+        self.debug_btn.pack(side="right", padx=(0, 8))
         self.update_btn = tk.Button(
             self.header,
             text="Update",
@@ -209,8 +229,9 @@ class SilviaDashboard(tk.Tk):
         self.nav_label = tk.Label(self.nav, text="Silvia", bg=chrome, fg=text, font=("Georgia", 18))
         self.nav_label.pack(anchor="w", padx=16, pady=(16, 12))
         self.nav_buttons: dict[str, tk.Button] = {}
-        titles = {p["id"]: p["title"] for p in (self.world.get("pages") or [])}
-        for pid in page_ids():
+        titles = {p["id"]: p["title"] for p in (self.world.get("pages") or []) if isinstance(p, dict)}
+        visible_ids = [pid for pid in titles if pid]
+        for pid in (visible_ids or page_ids()):
             btn = tk.Button(
                 self.nav,
                 text=titles.get(pid, pid),
@@ -349,6 +370,144 @@ class SilviaDashboard(tk.Tk):
         except Exception:
             return True
 
+    def _toggle_debug(self) -> None:
+        self._debug_on = not bool(getattr(self, "_debug_on", False))
+        from dashboard_debug import note
+
+        note("toggle", "on" if self._debug_on else "off", feature="health", ok=True)
+        self.render()
+
+    def _paint_probe_status(self) -> None:
+        probes = {e["id"]: e for e in self.world.get("entities") or [] if e.get("kind") == "probe"}
+        bits = []
+        for key, label in (
+            ("mempalace.hub", "Hub"),
+            ("grok.bot", "Bot"),
+            ("pi.lan", "Pi"),
+            ("probe.orchestrator", "Watch"),
+        ):
+            ent = probes.get(key) or {}
+            ok = ent.get("ok")
+            if ok is True:
+                state = "up"
+            elif ok is None:
+                state = "not checked"
+            else:
+                state = "down"
+            bits.append(f"{label} {state}")
+        try:
+            self.status.configure(text="    ".join(bits))
+        except tk.TclError:
+            return
+
+    def _schedule_stack_health(self, delay: int) -> None:
+        try:
+            self.after(delay, self._stack_health_tick)
+        except tk.TclError:
+            return
+
+    def _stack_health_tick(self) -> None:
+        if not getattr(self, "_stack_health_busy", False):
+            self._stack_health_busy = True
+            threading.Thread(target=self._stack_health_work, name="silvia-stack-health", daemon=True).start()
+        self._schedule_stack_health(30000)
+
+    def _stack_health_work(self) -> None:
+        try:
+            from live import load_probes
+
+            probes = load_probes(http=True)
+            hub = probes.get("mempalace.hub") if isinstance(probes.get("mempalace.hub"), dict) else {}
+            if hub.get("ok") is False and not getattr(self, "_hub_start_tried", False):
+                self._hub_start_tried = True
+                try:
+                    subprocess.run(
+                        ["schtasks", "/Run", "/TN", "MemPalaceMCP-HTTP"],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+                    time.sleep(2)
+                    probes = load_probes(http=True)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            self._pending_health = probes
+            try:
+                from dashboard_debug import note
+
+                for key, label in (
+                    ("mempalace.hub", "hub"),
+                    ("grok.bot", "bot"),
+                    ("pi.lan", "pi"),
+                    ("orchestrator", "watch"),
+                ):
+                    row = probes.get(key) if isinstance(probes.get(key), dict) else {}
+                    ok = row.get("ok")
+                    note(
+                        label,
+                        str(row.get("url") or row.get("via") or row.get("body") or ""),
+                        feature="health",
+                        ok=ok if isinstance(ok, bool) else None,
+                        repeat=False,
+                    )
+            except Exception:
+                pass
+            self.after(0, self._apply_stack_health)
+        except Exception as exc:
+            try:
+                from dashboard_debug import note
+
+                note("check", type(exc).__name__, feature="health", ok=False)
+            except Exception:
+                return
+        finally:
+            self._stack_health_busy = False
+
+    def _apply_stack_health(self) -> None:
+        probes = getattr(self, "_pending_health", None)
+        self._pending_health = None
+        if not isinstance(probes, dict):
+            return
+        current = self.world.get("probes") if isinstance(self.world.get("probes"), dict) else {}
+        current.update(probes)
+        self.world["probes"] = current
+        entities = []
+        for ent in self.world.get("entities") or []:
+            if ent.get("kind") != "probe":
+                entities.append(ent)
+                continue
+            key = "orchestrator" if ent.get("id") == "probe.orchestrator" else ent.get("id")
+            body = probes.get(key) if isinstance(probes.get(key), dict) else None
+            if body is None or "ok" not in body:
+                entities.append(ent)
+                continue
+            ent = dict(ent)
+            ent["ok"] = body.get("ok")
+            ent["description"] = str(body.get("url") or body.get("path") or ent.get("description") or "")
+            entities.append(ent)
+        self.world["entities"] = entities
+        self._paint_probe_status()
+
+    def _keep_session_listener(self) -> None:
+        def work() -> None:
+            try:
+                from remote_sessions import ensure_listener
+
+                ensure_listener()
+                from dashboard_debug import note
+
+                note("ensure", "session listener", feature="listener", ok=True)
+            except Exception as exc:
+                try:
+                    from dashboard_debug import note
+
+                    note("ensure", type(exc).__name__, feature="listener", ok=False)
+                except Exception:
+                    return
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _schedule_auto_refresh(self, delay_ms: int | None = None) -> None:
         if getattr(self, "_auto_refresh_after", None) is not None:
             return
@@ -381,6 +540,12 @@ class SilviaDashboard(tk.Tk):
         self._update_after = None
 
         def work() -> None:
+            try:
+                from remote_sessions import ensure_listener
+
+                ensure_listener()
+            except Exception:
+                pass
             try:
                 import dashboard_update
 
@@ -732,13 +897,66 @@ class SilviaDashboard(tk.Tk):
                         self._task_open.add(key)
                     self.render()
                     return
+                if page == "projects" and hit.get("id") == "project-share":
+                    self._project_share()
+                    return
+                if page == "projects" and str(hit.get("id") or "").startswith("project-row-share:"):
+                    self._project_share_id(str(hit["id"]).split(":", 1)[1])
+                    return
+                if page == "projects" and hit.get("id") == "project-sync":
+                    self._project_sync_soon()
+                    return
+                if page == "projects" and str(hit.get("id") or "").startswith("project-resume:"):
+                    self._project_resume(str(hit["id"]).split(":", 1)[1])
+                    return
+                if page == "projects" and str(hit.get("id") or "").startswith("project-stop:"):
+                    self._project_stop(str(hit["id"]).split(":", 1)[1])
+                    return
+                if page == "projects" and str(hit.get("id") or "").startswith("project-pick:"):
+                    self._project_pick(str(hit["id"]).split(":", 1)[1])
+                    return
+                if page == "files" and hit.get("id") == "file-add":
+                    self._file_add()
+                    return
+                if page == "files" and str(hit.get("id") or "").startswith("file-send:"):
+                    _kind, ip, name = str(hit["id"]).split(":", 2)
+                    self._file_send(ip, name)
+                    return
+                if page == "files" and str(hit.get("id") or "").startswith("file-get:"):
+                    _kind, ip, name = str(hit["id"]).split(":", 2)
+                    self._file_get(ip, name)
+                    return
+                if page == "family-pack" and hit.get("id") == "family-update-all":
+                    self._family_update_all()
+                    return
+                if page == "family-pack" and str(hit.get("id") or "").startswith("family-install:"):
+                    self._family_install(str(hit["id"]).split(":", 1)[1])
+                    return
+                if page == "family-pack" and str(hit.get("id") or "").startswith("family-uninstall"):
+                    self._family_install("uninstall")
+                    return
+                if page == "family-pack" and str(hit.get("id") or "").startswith("family-launch:"):
+                    self._family_launch(str(hit["id"]).split(":", 1)[1])
+                    return
+                if page == "family-pack" and str(hit.get("id") or "").startswith("family-update:"):
+                    self._family_update_one(str(hit["id"]).split(":", 1)[1])
+                    return
+                if page == "sessions" and str(hit.get("id") or "").startswith("nickname:"):
+                    self._change_nickname(str(hit["id"]).split(":", 1)[1])
+                    return
+                if page == "sessions" and str(hit.get("id") or "").startswith("remote-access:"):
+                    from remote_access import toggle_remote
+
+                    toggle_remote(str(hit["id"]).split(":", 1)[1])
+                    self.render()
+                    return
                 if page == "sessions" and str(hit.get("id") or "").startswith("device:"):
                     self._sessions_device = str(hit["id"]).split(":", 1)[1]
                     self._sessions_section = None
                     self.render()
                     return
                 if page == "sessions" and hit.get("id") == "debug-toggle":
-                    self._debug_on = not bool(getattr(self, "_debug_on", False))
+                    self._toggle_debug()
                     self.render()
                     return
                 if page == "sessions" and (
@@ -880,6 +1098,7 @@ class SilviaDashboard(tk.Tk):
     def _render_now(self) -> None:
         self._apply_task_focus()
         self._apply_chrome()
+        self._mark_family_pack_nav()
         page = self.world.get("page") or "overview"
         pal = self._pal()
         for pid, btn in self.nav_buttons.items():
@@ -925,6 +1144,12 @@ class SilviaDashboard(tk.Tk):
             self.hits = draw_task_view(self.canvas, view, pal, expanded=self._task_open)
         elif page == "sessions":
             self._draw_sessions(view)
+        elif page == "family-pack":
+            self._draw_family_pack()
+        elif page == "files":
+            self._draw_files()
+        elif page == "projects":
+            self._draw_projects()
         elif page == "commands":
             self._draw_commands(view)
         else:
@@ -966,25 +1191,15 @@ class SilviaDashboard(tk.Tk):
             self.detail.insert("1.0", "Entry-point commands for this dashboard.")
         else:
             self.detail.insert("1.0", "Select a name to read where it lives.")
+        if bool(getattr(self, "_debug_on", False)):
+            from dashboard_debug import snapshot
+
+            self.detail.insert("end", "\n\n" + snapshot())
+            self.debug_btn.configure(text="Debug on", fg=pal["accent"])
+        elif hasattr(self, "debug_btn"):
+            self.debug_btn.configure(text="Debug", fg=text)
         self._fit_detail()
-        probes = {e["id"]: e for e in self.world.get("entities") or [] if e.get("kind") == "probe"}
-        bits = []
-        for key, label in (
-            ("mempalace.hub", "Hub"),
-            ("grok.bot", "Bot"),
-            ("pi.lan", "Pi"),
-            ("probe.orchestrator", "Watch"),
-        ):
-            ent = probes.get(key) or {}
-            ok = ent.get("ok")
-            if ok is True:
-                state = "up"
-            elif ok is None:
-                state = "not checked"
-            else:
-                state = "down"
-            bits.append(f"{label} {state}")
-        self.status.configure(text="    ".join(bits))
+        self._paint_probe_status()
 
     def _apply_scroll(self, content_h: int, content_w: int | None = None) -> None:
         view_w = max(self.canvas.winfo_width(), 1)
@@ -1696,6 +1911,12 @@ class SilviaDashboard(tk.Tk):
             if count == 1:
                 return "1 active session"
             return f"{count} active sessions"
+        if page == "family-pack":
+            return "Installer portions, launch, and updates"
+        if page == "files":
+            return "Share files with the other family devices"
+        if page == "projects":
+            return "The same project on every family computer, through the Pi"
         if page == "commands":
             count = len(view.get("commands") or [])
             if count == 1:
@@ -1966,6 +2187,832 @@ class SilviaDashboard(tk.Tk):
         if query and rows:
             self._arm_find(len(rows), [(self.canvas, 16)])
 
+    def _schedule_project_sync(self, delay: int) -> None:
+        self.after(delay, self._project_sync_tick)
+
+    def _project_sync_tick(self) -> None:
+        if not getattr(self, "_project_sync_busy", False):
+            self._project_sync_busy = True
+            threading.Thread(target=self._project_sync_work, name="silvia-projects", daemon=True).start()
+        self._schedule_project_sync(30000)
+
+    def _project_sync_soon(self) -> None:
+        if getattr(self, "_project_sync_busy", False):
+            return
+        self._project_sync_busy = True
+        threading.Thread(target=self._project_sync_work, name="silvia-projects", daemon=True).start()
+
+    def _project_sync_work(self) -> None:
+        from project_store import list_remote, load_registry, save_registry, sync_project
+
+        try:
+            rows = load_registry()
+            notes = []
+            for row in rows:
+                result = sync_project(row)
+                notes.append(f"{row.get('name')}: {result.get('action') or result.get('reason')}")
+                try:
+                    from dashboard_debug import note
+
+                    note(
+                        str(row.get("name") or "project"),
+                        str(result.get("reason") or result.get("action") or ""),
+                        feature="projects",
+                        ok=bool(result.get("ok")),
+                        repeat=False,
+                    )
+                except Exception:
+                    pass
+            save_registry(rows)
+            found = list_remote()
+            if found.get("ok"):
+                self._project_remote = list(found.get("projects") or [])
+                self._project_remote_error = ""
+            self._project_note = "; ".join(notes)
+            self.after(0, self._project_refresh)
+        finally:
+            self._project_sync_busy = False
+
+    def _project_refresh(self) -> None:
+        if str(self.world.get("page") or "") == "projects":
+            self.render()
+
+    def _project_share(self) -> None:
+        import tkinter.filedialog as filedialog
+
+        from project_store import load_registry, make_id, save_registry
+
+        chosen = filedialog.askdirectory(title="Share a project folder")
+        if not chosen:
+            return
+        folder = Path(chosen)
+        rows = load_registry()
+        if any(Path(str(row.get("root") or "")).resolve() == folder.resolve() for row in rows):
+            self.status.configure(text="That folder is already a shared project.")
+            return
+        project_id = make_id(folder.name, folder, {str(row.get("id") or "") for row in rows})
+        rows.append({"id": project_id, "name": folder.name, "root": str(folder), "base": {}})
+        save_registry(rows)
+        self.status.configure(text="Sharing " + folder.name)
+        self._project_sync_soon()
+
+    def _project_share_id(self, project_id: str) -> None:
+        from project_store import load_registry, local_projects, save_registry
+
+        rows = load_registry()
+        if any(str(row.get("id") or "") == project_id for row in rows):
+            return
+        found = next((item for item in local_projects(registry=rows) if item.get("id") == project_id), None)
+        if found is None or found.get("shared"):
+            return
+        rows.append({"id": project_id, "name": found["name"], "root": found["root"], "base": {}})
+        save_registry(rows)
+        self.status.configure(text="Sharing " + str(found["name"]))
+        self.render()
+        self._project_sync_soon()
+
+    def _project_stop(self, project_id: str) -> None:
+        from project_store import load_registry, save_registry
+
+        rows = [row for row in load_registry() if str(row.get("id") or "") != project_id]
+        save_registry(rows)
+        self.status.configure(text="Stopped sharing on this computer. The Pi copy remains.")
+        self.render()
+
+    def _project_resume(self, project_id: str) -> None:
+        from project_store import load_registry, local_projects
+
+        rows = load_registry()
+        found = next((item for item in local_projects(registry=rows) if item.get("id") == project_id), None)
+        session = (found or {}).get("session") if isinstance((found or {}).get("session"), dict) else {}
+        session_id = str(session.get("id") or "")
+        root = str((found or {}).get("root") or "")
+        title = str(session.get("title") or session_id)
+        if not session_id or not root:
+            self._resume_note(False, "no-session")
+            self.status.configure(text="This project has no session yet.")
+            return
+        self._resume_note(True, "checking " + session_id)
+        self.status.configure(text="Checking where the session is running...")
+        threading.Thread(
+            target=self._project_resume_check,
+            args=(project_id, session_id, root, title),
+            name="silvia-project-resume",
+            daemon=True,
+        ).start()
+
+    def _project_resume_check(self, project_id: str, session_id: str, root: str, title: str) -> None:
+        from project_store import active_session_host
+        from sessions_live import live_sessions
+
+        peers = []
+        for device in list(self.world.get("devices") or []):
+            if not isinstance(device, dict) or device.get("local"):
+                continue
+            ip = str(device.get("tailscale_ip") or "")
+            if ip:
+                peers.append((ip, str(device.get("hostname") or device.get("label") or ip)))
+
+        def ask(ip: str) -> dict:
+            from remote_sessions import ask_device
+
+            return ask_device(ip, "list", timeout=8)
+
+        from project_store import session_installed, sync_session
+
+        home = Path.home() / ".grok"
+        try:
+            if not session_installed(Path(root), session_id, home):
+                synced = sync_session({"id": project_id, "root": root, "session": {"id": session_id}}, grok_home=home)
+                self._resume_note(bool(synced.get("ok")), str(synced.get("action") or synced.get("reason") or "sync"))
+            host = active_session_host(session_id, live_sessions(), peers, ask)
+        except Exception as exc:
+            self._resume_note(False, type(exc).__name__)
+            self.after(0, lambda: self.status.configure(text="Resume could not check the session."))
+            return
+        self.after(0, lambda: self._project_resume_decide(project_id, session_id, root, title, host))
+
+    def _change_nickname(self, device_id: str) -> None:
+        from device_nickname import local_nickname, own_nickname, save_local, save_own
+
+        device = next(
+            (item for item in list(self.world.get("devices") or []) if str(item.get("id") or "") == device_id),
+            None,
+        )
+        if not isinstance(device, dict):
+            return
+        local = bool(device.get("local"))
+        current = own_nickname() if local else local_nickname(device_id)
+        host = str(device.get("hostname") or device_id)
+        box = tk.Toplevel(self)
+        box.title("Change Nickname")
+        box.transient(self)
+        box.grab_set()
+        box.resizable(False, False)
+        if local:
+            message = (
+                f"This name is shown on every family dashboard. "
+                f"The computer name ({host}) stays under it."
+            )
+        else:
+            message = (
+                "This name stays on this computer. Other dashboards keep the name that device chose."
+            )
+        tk.Label(box, text=message, wraplength=420, justify="left").pack(padx=16, pady=(16, 8))
+        entry = tk.Entry(box, width=42)
+        entry.insert(0, current)
+        entry.pack(padx=16, pady=(0, 12))
+        entry.focus_set()
+
+        def save() -> None:
+            value = entry.get()
+            if local:
+                save_own(value)
+                self.status.configure(text="Nickname saved. Other dashboards will show it.")
+            else:
+                save_local(device_id, value)
+                self.status.configure(text="That name stays on this computer.")
+            box.destroy()
+            self.render()
+
+        def clear() -> None:
+            entry.delete(0, "end")
+
+        buttons = tk.Frame(box)
+        buttons.pack(padx=16, pady=(0, 16))
+        tk.Button(buttons, text="Save", command=save).pack(side="left", padx=(0, 8))
+        tk.Button(buttons, text="Clear", command=clear).pack(side="left")
+        box.bind("<Return>", lambda _event: save())
+        box.protocol("WM_DELETE_WINDOW", box.destroy)
+
+    def _ask_shutdown_resume(self, host: str, title: str) -> bool:
+        box = tk.Toplevel(self)
+        box.title("Session is running")
+        box.transient(self)
+        box.grab_set()
+        box.resizable(False, False)
+        message = (
+            f"{title} is running on {host}. "
+            "End it there and resume it on this computer, or cancel?"
+        )
+        tk.Label(box, text=message, wraplength=420, justify="left").pack(padx=16, pady=(16, 8))
+        choice = {"ok": False}
+
+        def shutdown() -> None:
+            choice["ok"] = True
+            box.destroy()
+
+        def cancel() -> None:
+            box.destroy()
+
+        buttons = tk.Frame(box)
+        buttons.pack(padx=16, pady=(0, 16))
+        tk.Button(buttons, text="End session and resume", command=shutdown).pack(side="left", padx=(0, 8))
+        tk.Button(buttons, text="Cancel", command=cancel).pack(side="left")
+        box.protocol("WM_DELETE_WINDOW", cancel)
+        self.wait_window(box)
+        return bool(choice["ok"])
+
+    def _project_resume_decide(self, project_id: str, session_id: str, root: str, title: str, host: str) -> None:
+        from project_store import resume_choice
+
+        shutdown = False
+        if host:
+            shutdown = self._ask_shutdown_resume(host, title)
+        choice = resume_choice(host, shutdown)
+        if choice == "cancel":
+            self._resume_note(False, "cancelled " + host)
+            self.status.configure(text="Resume cancelled. The session stays where it is running.")
+            return
+        if choice == "shutdown-and-resume":
+            self._resume_note(True, "ending " + host)
+            self.status.configure(text="Ending the session on " + host + " and copying it here...")
+            if not self._shutdown_session(session_id, host):
+                self._resume_note(False, "still-running " + host)
+                self.status.configure(text="The session is still running, so it was not resumed here.")
+                return
+            self._pull_ended_session(project_id, root)
+        self._start_project_resume(session_id, root, title)
+
+    def _pull_ended_session(self, project_id: str, root: str) -> None:
+        """Copy the session again after it has been ended, so the last turn is included."""
+        from project_store import sync_session
+
+        try:
+            synced = sync_session(
+                {"id": project_id, "root": root, "session": {}},
+                grok_home=Path.home() / ".grok",
+            )
+            self._resume_note(bool(synced.get("ok")), str(synced.get("action") or synced.get("reason") or "pull"))
+        except Exception as exc:
+            self._resume_note(False, type(exc).__name__)
+
+    def _resume_note(self, ok: bool, detail: str) -> None:
+        try:
+            from dashboard_debug import note
+
+            note("resume", detail, feature="sessions", ok=ok)
+        except Exception:
+            return
+
+    def _shutdown_session(self, session_id: str, host: str) -> bool:
+        if host == "this computer":
+            from sessions_live import stop_live_session
+
+            return stop_live_session(session_id)
+        for device in list(self.world.get("devices") or []):
+            if not isinstance(device, dict):
+                continue
+            name = str(device.get("hostname") or device.get("label") or "")
+            ip = str(device.get("tailscale_ip") or "")
+            if name != host and ip != host:
+                continue
+            from remote_sessions import ask_device
+
+            result = ask_device(ip, "stop-session", session_id=session_id, timeout=300)
+            return bool(result.get("ok"))
+        return False
+
+    def _start_project_resume(self, session_id: str, root: str, title: str) -> None:
+        from project_store import resume_command, session_installed
+        from sessions_live import start_resume_process
+
+        if not session_installed(Path(root), session_id):
+            self._resume_note(False, "not-installed")
+            self.status.configure(text="The session files are not on this computer yet.")
+            return
+        command = resume_command(session_id, Path(root))
+        try:
+            started = start_resume_process(command, root)
+        except OSError as exc:
+            try:
+                from dashboard_debug import note
+
+                note("resume", str(exc), feature="sessions", ok=False)
+            except Exception:
+                pass
+            self.status.configure(text=str(exc)[:180])
+            return
+        try:
+            from dashboard_debug import note
+
+            note("resume", session_id, feature="sessions", ok=True)
+        except Exception:
+            pass
+        self.status.configure(text="Resuming " + title)
+
+    def _project_pick(self, project_id: str) -> None:
+        from project_store import load_registry, save_registry
+
+        rows = load_registry()
+        if any(str(row.get("id") or "") == project_id for row in rows):
+            self.status.configure(text="This computer already has that project.")
+            return
+        found = next((item for item in list(getattr(self, "_project_remote", []) or []) if str(item.get("id") or "") == project_id), None)
+        name = str((found or {}).get("name") or project_id)
+        root = Path.home() / ".grok" / "projects" / project_id
+        rows.append({"id": project_id, "name": name, "root": str(root), "base": {}})
+        save_registry(rows)
+        self.status.configure(text="Picking up " + name)
+        self._project_sync_soon()
+
+    def _project_button(
+        self,
+        x0: int,
+        y: int,
+        x1: int,
+        label: str,
+        clickable: bool,
+        hit_id: str,
+        pal: dict[str, Any],
+    ) -> None:
+        color = pal["accent"] if clickable else pal["muted"]
+        self.canvas.create_rectangle(x0, y, x1, y + 32, fill=pal["card"], outline=color)
+        self.canvas.create_text(x0 + 10, y + 6, text=label, fill=color, anchor="nw", font=("Segoe UI", 10, "bold"))
+        if clickable:
+            self.hits.append({"id": hit_id, "x0": x0, "x1": x1, "y0": y, "y1": y + 32})
+
+    def _draw_projects(self) -> None:
+        from project_store import attach_local_sessions, list_remote, load_registry, local_projects
+
+        if not getattr(self, "_project_list_started", False):
+            self._project_list_started = True
+            threading.Thread(target=self._load_project_list, name="silvia-project-list", daemon=True).start()
+        pal = self._pal()
+        width = max(self.canvas.winfo_width(), 720)
+        shared_rows = load_registry()
+        local = attach_local_sessions(local_projects(registry=shared_rows))
+        local_ids = {str(row.get("id") or "") for row in shared_rows}
+        y = 8
+        self.canvas.create_rectangle(16, y, 190, y + 36, fill=pal["card"], outline=pal["accent"])
+        self.canvas.create_text(28, y + 8, text="Share folder", fill=pal["accent"], anchor="nw", font=("Segoe UI", 12, "bold"))
+        self.hits.append({"id": "project-share", "x0": 16, "x1": 190, "y0": y, "y1": y + 36})
+        self.canvas.create_rectangle(206, y, 340, y + 36, fill=pal["card"], outline=pal["accent"])
+        self.canvas.create_text(218, y + 8, text="Sync now", fill=pal["accent"], anchor="nw", font=("Segoe UI", 12, "bold"))
+        self.hits.append({"id": "project-sync", "x0": 206, "x1": 340, "y0": y, "y1": y + 36})
+        y += 52
+        note = str(getattr(self, "_project_note", "") or "")
+        if note:
+            self.canvas.create_text(16, y, text=self._clip(note, 110), fill=pal["muted"], anchor="nw", font=("Segoe UI", 10))
+            y += 28
+        self.canvas.create_text(16, y, text="On this computer", fill=pal["text"], anchor="nw", font=("Segoe UI", 13, "bold"))
+        y += 28
+        if not local:
+            self.canvas.create_text(32, y, text="No projects yet.", fill=pal["muted"], anchor="nw", font=("Segoe UI", 10))
+            y += 32
+        for row in local:
+            project_id = str(row.get("id") or "")
+            shared = bool(row.get("shared"))
+            if shared:
+                state = str(row.get("updated") or "sharing")
+            else:
+                state = "not shared"
+            label = f"{row.get('name') or project_id}  —  {state}"
+            self.canvas.create_text(32, y + 4, text=self._clip(label, 70), fill=pal["text"], anchor="nw", font=("Segoe UI", 11))
+            session = row.get("session") if isinstance(row.get("session"), dict) else {}
+            session_label = str(session.get("title") or "No session yet.")
+            self.canvas.create_text(32, y + 24, text=self._clip(session_label, 70), fill=pal["muted"], anchor="nw", font=("Segoe UI", 9))
+            stop_x1 = width - 24
+            stop_x0 = stop_x1 - 140
+            share_x1 = stop_x0 - 8
+            share_x0 = share_x1 - 90
+            resume_x1 = share_x0 - 8
+            resume_x0 = resume_x1 - 90
+            self._project_button(resume_x0, y, resume_x1, "Resume", bool(session.get("id")), "project-resume:" + project_id, pal)
+            self._project_button(share_x0, y, share_x1, "Share", shared is False, "project-row-share:" + project_id, pal)
+            self._project_button(stop_x0, y, stop_x1, "Stop sharing", shared is True, "project-stop:" + project_id, pal)
+            y += 56
+        y += 8
+        self.canvas.create_text(16, y, text="On the family store", fill=pal["text"], anchor="nw", font=("Segoe UI", 13, "bold"))
+        y += 28
+        remote = list(getattr(self, "_project_remote", []) or [])
+        if getattr(self, "_project_remote_error", ""):
+            self.canvas.create_text(32, y, text=str(self._project_remote_error), fill=pal["muted"], anchor="nw", font=("Segoe UI", 10))
+            y += 32
+        elif not remote:
+            self.canvas.create_text(32, y, text="No family projects yet.", fill=pal["muted"], anchor="nw", font=("Segoe UI", 10))
+            y += 32
+        for row in remote:
+            project_id = str(row.get("id") or "")
+            label = f"{row.get('name') or project_id}  —  {row.get('hostname') or 'family'}  —  {row.get('updated') or ''}"
+            self.canvas.create_text(32, y + 4, text=self._clip(label, 78), fill=pal["text"], anchor="nw", font=("Segoe UI", 11))
+            remote_session = str(row.get("session_title") or "No session yet.")
+            self.canvas.create_text(32, y + 24, text=self._clip(remote_session, 78), fill=pal["muted"], anchor="nw", font=("Segoe UI", 9))
+            if project_id not in local_ids:
+                self.canvas.create_rectangle(width - 140, y, width - 24, y + 32, fill=pal["card"], outline=pal["accent"])
+                self.canvas.create_text(width - 128, y + 6, text="Pick up", fill=pal["accent"], anchor="nw", font=("Segoe UI", 10, "bold"))
+                self.hits.append({"id": "project-pick:" + project_id, "x0": width - 140, "x1": width - 24, "y0": y, "y1": y + 32})
+            y += 56
+        self._scroll_one(self.canvas, y + 8, width)
+
+    def _load_project_list(self) -> None:
+        from project_store import list_remote
+
+        found = list_remote()
+        if found.get("ok"):
+            self._project_remote = list(found.get("projects") or [])
+            self._project_remote_error = ""
+        else:
+            self._project_remote = []
+            self._project_remote_error = str(found.get("reason") or "the project store did not answer")
+        self.after(0, self._project_refresh)
+
+    def _draw_files(self) -> None:
+        from file_share import list_shared
+        from sessions_live import device_sections
+
+        if not getattr(self, "_file_lists_started", False):
+            self._file_lists_started = True
+            self._refresh_file_lists()
+        pal = self._pal()
+        width = max(self.canvas.winfo_width(), 720)
+        devices = list(self.world.get("devices") or []) or device_sections(list(self.world.get("sessions") or []))
+        remotes = [item for item in devices if item.get("tailscale_ip") and not item.get("local")]
+        lists = getattr(self, "_file_lists", {}) or {}
+        y = 8
+        self.canvas.create_rectangle(16, y, 180, y + 36, fill=pal["card"], outline=pal["accent"])
+        self.canvas.create_text(28, y + 8, text="Add file", fill=pal["accent"], anchor="nw", font=("Segoe UI", 12, "bold"))
+        self.hits.append({"id": "file-add", "x0": 16, "x1": 180, "y0": y, "y1": y + 36})
+        y += 52
+        y = self._draw_file_rows(y, width, pal, "On this computer", list_shared(), remotes, "")
+        for device in remotes:
+            ip = str(device.get("tailscale_ip") or "")
+            found = lists.get(ip) or {}
+            rows = list(found.get("files") or []) if found.get("ok") else []
+            title = str(device.get("label") or device.get("hostname") or ip)
+            if not found:
+                title += " — asking"
+            elif not found.get("ok"):
+                title += " — did not answer"
+            y = self._draw_file_rows(y, width, pal, title, rows, [], ip)
+        self._scroll_one(self.canvas, y + 8, width)
+
+    def _draw_file_rows(
+        self,
+        y: int,
+        width: int,
+        pal: dict[str, Any],
+        title: str,
+        rows: list[dict[str, Any]],
+        remotes: list[dict[str, Any]],
+        remote_ip: str,
+    ) -> int:
+        self.canvas.create_text(16, y, text=title, fill=pal["text"], anchor="nw", font=("Segoe UI", 13, "bold"))
+        y += 28
+        if not rows:
+            self.canvas.create_text(32, y, text="No files yet.", fill=pal["muted"], anchor="nw", font=("Segoe UI", 10))
+            return y + 32
+        for row in rows:
+            name = str(row.get("name") or "")
+            size = int(row.get("bytes") or 0)
+            if size >= 1073741824:
+                label = f"{size / 1073741824:.1f} GB"
+            elif size >= 1048576:
+                label = f"{size / 1048576:.1f} MB"
+            else:
+                label = f"{max(size, 0) / 1024:.1f} KB"
+            self.canvas.create_rectangle(16, y, width - 24, y + 44, fill=pal["card"], outline="")
+            self.canvas.create_text(32, y + 12, text=self._clip(f"{name}  {label}", 70), fill=pal["text"], anchor="nw", font=("Segoe UI", 11))
+            x = width - 36
+            if remote_ip:
+                x0 = x - 72
+                self.canvas.create_rectangle(x0, y + 8, x, y + 36, fill=pal["card"], outline=pal["accent"])
+                self.canvas.create_text((x0 + x) // 2, y + 14, text="Get", fill=pal["accent"], anchor="n", font=("Segoe UI", 10, "bold"))
+                self.hits.append({"id": f"file-get:{remote_ip}:{name}", "x0": x0, "x1": x, "y0": y + 8, "y1": y + 36})
+            else:
+                for device in remotes:
+                    ip = str(device.get("tailscale_ip") or "")
+                    host = str(device.get("hostname") or ip)
+                    x0 = x - 150
+                    self.canvas.create_rectangle(x0, y + 8, x, y + 36, fill=pal["card"], outline=pal["accent"])
+                    self.canvas.create_text(x0 + 8, y + 14, text=self._clip("Send to " + host, 18), fill=pal["accent"], anchor="nw", font=("Segoe UI", 9, "bold"))
+                    self.hits.append({"id": f"file-send:{ip}:{name}", "x0": x0, "x1": x, "y0": y + 8, "y1": y + 36})
+                    x = x0 - 8
+            y += 52
+        return y + 8
+
+    def _refresh_file_lists(self) -> None:
+        from remote_sessions import ask_device
+        from sessions_live import device_sections
+
+        devices = list(self.world.get("devices") or []) or device_sections(list(self.world.get("sessions") or []))
+        remotes = [(str(item.get("tailscale_ip") or ""), str(item.get("hostname") or "")) for item in devices if item.get("tailscale_ip") and not item.get("local")]
+
+        def work() -> None:
+            found: dict[str, dict[str, Any]] = {}
+            for ip, _host in remotes:
+                if not ip:
+                    continue
+                result = ask_device(ip, "files", timeout=8)
+                found[ip] = result if isinstance(result, dict) else {"ok": False, "reason": "bad-answer"}
+
+            def apply() -> None:
+                if not self.winfo_exists():
+                    return
+                self._file_lists = found
+                if self.world.get("page") == "files":
+                    self.render()
+
+            try:
+                self.after(0, apply)
+            except Exception:
+                return
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _file_add(self) -> None:
+        from tkinter import filedialog
+
+        from file_share import add_shared
+
+        chosen = filedialog.askopenfilename(parent=self, title="Add a file to the family share")
+        if not chosen:
+            return
+        result = add_shared(Path(chosen))
+        self.status.configure(text=(result.get("name") or result.get("reason") or "file")[:180])
+        self.render()
+
+    def _file_send(self, ip: str, name: str) -> None:
+        from file_share import send_shared
+
+        self.status.configure(text=f"Sending {name}...")
+
+        def work() -> None:
+            try:
+                result = send_shared(ip, name)
+                text = f"Sent {name}." if result.get("ok") else f"Did not send {name}. {result.get('reason') or ''}"
+                from dashboard_debug import note
+
+                note("send", f"{name} {result.get('reason') or ''}", feature="files", ok=bool(result.get("ok")))
+            except (OSError, ValueError) as exc:
+                text = f"Did not send {name}. {exc}"
+                from dashboard_debug import note
+
+                note("send", str(exc), feature="files", ok=False)
+
+            def apply() -> None:
+                if self.winfo_exists():
+                    self.status.configure(text=text[:180])
+                    self._file_lists_started = False
+                    self.render()
+
+            try:
+                self.after(0, apply)
+            except Exception:
+                return
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _file_get(self, ip: str, name: str) -> None:
+        from file_share import receive_shared
+
+        self.status.configure(text=f"Getting {name}...")
+
+        def work() -> None:
+            try:
+                result = receive_shared(ip, name)
+                text = f"Got {name}." if result.get("ok") else f"Did not get {name}. {result.get('reason') or ''}"
+                from dashboard_debug import note
+
+                note("get", f"{name} {result.get('reason') or ''}", feature="files", ok=bool(result.get("ok")))
+            except (OSError, ValueError) as exc:
+                text = f"Did not get {name}. {exc}"
+                from dashboard_debug import note
+
+                note("get", str(exc), feature="files", ok=False)
+
+            def apply() -> None:
+                if self.winfo_exists():
+                    self.status.configure(text=text[:180])
+                    self.render()
+
+            try:
+                self.after(0, apply)
+            except Exception:
+                return
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _draw_family_pack(self) -> None:
+        from family_pack import components
+
+        pal = self._pal()
+        width = max(self.canvas.winfo_width(), 720)
+        checks = getattr(self, "_family_checks", {}) or {}
+        y = 8
+        self.canvas.create_rectangle(16, y, 220, y + 36, fill=pal["card"], outline=pal["accent"])
+        self.canvas.create_text(28, y + 8, text="Update all", fill=pal["accent"], anchor="nw", font=("Segoe UI", 12, "bold"))
+        self.hits.append({"id": "family-update-all", "x0": 16, "x1": 220, "y0": y, "y1": y + 36})
+        y += 52
+        for row in components():
+            key = str(row["id"])
+            found = checks.get(key) or {}
+            reason = str(found.get("reason") or "checking")
+            self.canvas.create_rectangle(16, y, width - 24, y + 96, fill=pal["card"], outline="")
+            self.canvas.create_text(32, y + 8, text=str(row["title"]), fill=pal["text"], anchor="nw", font=("Segoe UI", 13, "bold"))
+            self.canvas.create_text(
+                32,
+                y + 32,
+                text=self._clip(str(row["text"]), 110),
+                fill=pal["muted"],
+                anchor="nw",
+                font=("Segoe UI", 10),
+                width=width - 280,
+            )
+            from family_pack import is_installed
+
+            installed = is_installed(key) if key != "uninstall" else False
+            if found.get("available"):
+                status = "Update ready"
+            elif key == "dashboard":
+                status = "Already installed"
+            elif key == "uninstall":
+                status = "Removes the installed portions"
+            elif installed:
+                status = "Already installed"
+            else:
+                status = "Not installed"
+            self.canvas.create_text(32, y + 68, text=self._clip(status, 80), fill=pal["accent"] if found.get("available") else pal["muted"], anchor="nw", font=("Segoe UI", 10))
+            launch_x0, launch_x1 = width - 250, width - 150
+            update_x0, update_x1 = width - 136, width - 36
+            action_id = ""
+            action_text = ""
+            if key == "uninstall":
+                action_id = "family-uninstall"
+                action_text = "Uninstall"
+            elif key == "dashboard":
+                action_id = ""
+            elif installed:
+                action_id = f"family-launch:{key}"
+                action_text = "Launch"
+            else:
+                action_id = f"family-install:{key}"
+                action_text = "Install"
+            if action_id:
+                self.canvas.create_rectangle(launch_x0, y + 28, launch_x1, y + 64, fill=pal["card"], outline=pal["accent"])
+                self.canvas.create_text(
+                    (launch_x0 + launch_x1) // 2,
+                    y + 38,
+                    text=action_text,
+                    fill=pal["accent"],
+                    anchor="n",
+                    font=("Segoe UI", 11, "bold"),
+                )
+                self.hits.append({"id": action_id, "x0": launch_x0, "x1": launch_x1, "y0": y + 28, "y1": y + 64})
+            if not found.get("available"):
+                self.canvas.create_text(
+                    (update_x0 + update_x1) // 2,
+                    y + 38,
+                    text="No update",
+                    fill=pal["muted"],
+                    anchor="n",
+                    font=("Segoe UI", 10),
+                )
+            else:
+                self.canvas.create_rectangle(update_x0, y + 28, update_x1, y + 64, fill=pal["card"], outline=pal["accent"])
+                self.canvas.create_text(
+                    (update_x0 + update_x1) // 2,
+                    y + 38,
+                    text="Update",
+                    fill=pal["accent"],
+                    anchor="n",
+                    font=("Segoe UI", 11, "bold"),
+                )
+                self.hits.append({"id": f"family-update:{key}", "x0": update_x0, "x1": update_x1, "y0": y + 28, "y1": y + 64})
+            y += 108
+        self._scroll_one(self.canvas, y + 8, width)
+
+    def _family_refresh_checks(self) -> None:
+        from family_pack import check_all
+
+        def work() -> None:
+            found = check_all()
+
+            def apply() -> None:
+                self._family_checks = found
+                if not self.winfo_exists():
+                    return
+                self._mark_family_pack_nav()
+                if self.world.get("page") == "family-pack":
+                    self.render()
+
+            try:
+                self.after(0, apply)
+            except Exception:
+                return
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _mark_family_pack_nav(self) -> None:
+        from family_pack import nav_title
+
+        button = self.nav_buttons.get("family-pack")
+        if button is None:
+            return
+        title = nav_title(getattr(self, "_family_checks", {}) or {})
+        if button.cget("text") != title:
+            button.configure(text=title)
+
+    def _family_install(self, component_id: str) -> None:
+        from family_pack import components, run_portion
+
+        title = next((row["title"] for row in components() if row["id"] == component_id), component_id)
+        self.status.configure(text=f"Installing {title}...")
+
+        def work() -> None:
+            result = run_portion(component_id)
+            text = f"{title} installed." if result.get("ok") else f"{title} did not install. {result.get('reason') or ''}"
+
+            def apply() -> None:
+                if self.winfo_exists():
+                    self.status.configure(text=text[:180])
+                    self._family_refresh_checks()
+
+            try:
+                self.after(0, apply)
+            except Exception:
+                return
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _family_launch(self, component_id: str) -> None:
+        from family_pack import components, open_component
+
+        title = next((row["title"] for row in components() if row["id"] == component_id), component_id)
+        self.status.configure(text=f"Opening {title}...")
+
+        def work() -> None:
+            result = open_component(component_id)
+            if result.get("opened"):
+                text = f"Opened {title}."
+            elif result.get("reason"):
+                text = f"{title}: {result.get('reason')}"
+            elif result.get("ok"):
+                text = f"{title} is ready."
+            else:
+                text = f"{title} did not open."
+
+            def apply() -> None:
+                if self.winfo_exists():
+                    self.status.configure(text=text[:180])
+                    self._family_refresh_checks()
+
+            try:
+                self.after(0, apply)
+            except Exception:
+                return
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _family_update_one(self, component_id: str) -> None:
+        from family_pack import apply_update, components
+
+        title = next((row["title"] for row in components() if row["id"] == component_id), component_id)
+        self.status.configure(text=f"Checking {title}...")
+
+        def work() -> None:
+            result = apply_update(component_id)
+            if result.get("applied") is False and result.get("ok"):
+                text = f"{title} is current."
+            elif result.get("ok"):
+                text = f"{title} updated."
+            else:
+                text = f"{title} did not update. {result.get('reason') or ''}"
+
+            def apply() -> None:
+                if self.winfo_exists():
+                    self.status.configure(text=text[:180])
+                    self._family_refresh_checks()
+
+            try:
+                self.after(0, apply)
+            except Exception:
+                return
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _family_update_all(self) -> None:
+        from family_pack import apply_ready
+
+        self.status.configure(text="Checking Family Pack updates...")
+
+        def work() -> None:
+            results = apply_ready()
+            changed = [str(item.get("id") or "") for item in results if item.get("applied") or item.get("files")]
+            text = "Family Pack is current." if not changed else "Updated " + ", ".join(changed) + "."
+
+            def apply() -> None:
+                if self.winfo_exists():
+                    self.status.configure(text=text[:180])
+                    self._family_refresh_checks()
+
+            try:
+                self.after(0, apply)
+            except Exception:
+                return
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _draw_sessions(self, view: dict[str, Any]) -> None:
         from sessions_live import device_sections
 
@@ -2007,32 +3054,97 @@ class SilviaDashboard(tk.Tk):
             y += 8
         selected = self._sessions_device
         for device in devices:
-            label = str(device.get("label") or device.get("hostname") or device.get("id") or "")
-            if query and query not in f"{label} {device.get('id')}".lower():
+            from device_nickname import present
+
+            primary, secondary = present(device)
+            label = primary
+            if query and query not in f"{primary} {secondary} {device.get('hostname')} {device.get('id')}".lower():
                 sessions = list(device.get("sessions") or [])
                 if not any(query in f"{row.get('title')} {row.get('session_id')} {row.get('cwd')}".lower() for row in sessions):
                     continue
             open_device = str(device.get("id") or "") == selected
-            self.canvas.create_rectangle(16, y, width - 24, y + 44, fill=pal["card"], outline=pal["accent"] if open_device else "")
+            device_id = str(device.get("id") or "")
+            from remote_access import remote_blocked
+
+            blocked = remote_blocked(device_id)
+            row_h = 72
+            toggle_x1 = width - 32
+            toggle_x0 = toggle_x1 - 104
+            nick_x1 = toggle_x0 - 8
+            nick_x0 = nick_x1 - 156
+            self.canvas.create_rectangle(16, y, width - 24, y + row_h, fill=pal["card"], outline=pal["accent"] if open_device else "")
             self.canvas.create_text(
                 32,
-                y + 12,
+                y + 10,
                 text=label,
                 fill=pal["text"],
                 anchor="nw",
                 font=("Segoe UI", 13, "bold"),
             )
+            if secondary:
+                self.canvas.create_text(
+                    32,
+                    y + 36,
+                    text=secondary,
+                    fill=pal["muted"],
+                    anchor="nw",
+                    font=("Segoe UI", 10),
+                )
+            self.canvas.create_rectangle(nick_x0, y + 20, nick_x1, y + 52, fill=pal["card"], outline=pal["accent"])
+            self.canvas.create_text(
+                nick_x0 + 10,
+                y + 28,
+                text="Change Nickname",
+                fill=pal["accent"],
+                anchor="nw",
+                font=("Segoe UI", 10, "bold"),
+            )
+            self.canvas.create_rectangle(
+                toggle_x0,
+                y + 20,
+                toggle_x1,
+                y + 52,
+                fill=pal["card"],
+                outline=pal["muted"] if blocked else pal["accent"],
+            )
+            self.canvas.create_text(
+                toggle_x0 + 12,
+                y + 28,
+                text="Blocked" if blocked else "Allowed",
+                fill=pal["muted"] if blocked else pal["accent"],
+                anchor="nw",
+                font=("Segoe UI", 11, "bold"),
+            )
             self.hits.append(
                 {
-                    "id": f"device:{device.get('id')}",
-                    "x0": 16,
-                    "x1": width - 24,
-                    "y0": y,
-                    "y1": y + 44,
+                    "id": f"nickname:{device_id}",
+                    "x0": nick_x0,
+                    "x1": nick_x1,
+                    "y0": y + 20,
+                    "y1": y + 52,
                     "device": device,
                 }
             )
-            y += 52
+            self.hits.append(
+                {
+                    "id": f"remote-access:{device_id}",
+                    "x0": toggle_x0,
+                    "x1": toggle_x1,
+                    "y0": y + 20,
+                    "y1": y + 52,
+                }
+            )
+            self.hits.append(
+                {
+                    "id": f"device:{device_id}",
+                    "x0": 16,
+                    "x1": nick_x0 - 8,
+                    "y0": y,
+                    "y1": y + row_h,
+                    "device": device,
+                }
+            )
+            y += row_h + 8
             if not open_device:
                 continue
             if not device.get("local"):
@@ -2243,17 +3355,57 @@ class SilviaDashboard(tk.Tk):
             pass
         self.render()
 
+    def _remote_work_blocked(self, device_id: str) -> bool:
+        from remote_access import remote_blocked
+        from sessions_live import local_device_id, merged_device_rows
+
+        local_id = local_device_id(merged_device_rows())
+        target = str(device_id or "").strip().lower()
+        if remote_blocked(target) or remote_blocked(local_id):
+            self._sessions_pathway = {
+                "device": target or local_id,
+                "text": "Remote work for this device is blocked.",
+                "command": "",
+            }
+            self.render()
+            return True
+        return False
+
     def _request_remote_session(self, device: dict[str, Any], resume_session: str = "") -> None:
         """Ask that device to open the session. Do not start it on this PC."""
         from remote_sessions import ask_device
+        from sessions_live import session_background
 
         host = str(device.get("hostname") or device.get("id") or "that device")
+        if self._remote_work_blocked(str(device.get("id") or "")):
+            return
         ip = str(device.get("tailscale_ip") or "")
         session_id = str(resume_session or "").strip()
         action = "resume" if session_id else "new-session"
-        result = ask_device(ip, action, session_id=session_id)
-        if result.get("ok"):
-            text = f"Asked {host} to resume {session_id}." if session_id else f"Asked {host} to open a new session."
+        hidden = session_background(session_id or "new")
+        result = ask_device(
+            ip,
+            action,
+            session_id=session_id,
+            text="background" if hidden else "visible",
+            timeout=20,
+        )
+        started = str(result.get("session_id") or session_id or "")
+        if result.get("ok") and started:
+            self._open_session_popout(
+                {
+                    "session_id": started,
+                    "remote": True,
+                    "remote_ip": ip,
+                    "remote_host": host,
+                    "pid": "",
+                    "cwd": "",
+                    "title": started,
+                }
+            )
+            text = f"Opened the copy of {started} on {host}."
+        elif result.get("ok"):
+            text = f"Asked {host} to open a session. The session id was not ready."
         else:
             text = f"{host} did not open the session. {result.get('reason') or 'it did not answer'}."
         self._sessions_pathway = {"device": str(device.get("id") or ""), "text": text, "command": ""}
@@ -2367,6 +3519,8 @@ class SilviaDashboard(tk.Tk):
 
         session_id = str(row.get("session_id") or "")
         if not session_id:
+            return
+        if row.get("remote_ip") and self._remote_work_blocked(str(self._sessions_device or "")):
             return
         existing = self._session_popouts.get(session_id)
         if existing is not None:

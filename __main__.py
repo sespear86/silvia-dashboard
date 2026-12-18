@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import socket
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,7 +20,45 @@ from layout import is_curved_edge, layout_tree, parents_left_of_children, tree_r
 from theme import DEFAULT_LAYOUT_ID, DEFAULT_SCHEME, apply_selection, geometry_key, paint_tokens, select
 from trees import diagrams_view, expand_tree, list_overflow, update_giant
 from systems import is_system, open_system, overview_systems, pages_payload
-from world import build_world, evolve, page_ids, page_list, page_view, select_entity, switch_page
+from world import build_world, evolve, page_ids, page_list, page_view, pages_for_host, select_entity, switch_page
+
+
+def _ensure_tailscale_service() -> None:
+    """Start Tailscale when this dashboard opens. A quit tray used to leave the tunnel down.
+
+    A tunnel that is already up is left alone, so launch does not wait on service control.
+    """
+    if os.name != "nt":
+        return
+    flags = 0x08000000
+    exe = Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "Tailscale" / "tailscale.exe"
+    if exe.is_file():
+        try:
+            state = subprocess.run(
+                [str(exe), "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=flags,
+            )
+            payload = json.loads(state.stdout or "{}") if state.returncode == 0 else {}
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            payload = {}
+        if str(payload.get("BackendState") or "") == "Running":
+            return
+    subprocess.run(["sc", "config", "Tailscale", "start=", "auto"], capture_output=True, creationflags=flags)
+    subprocess.run(["sc", "start", "Tailscale"], capture_output=True, creationflags=flags)
+    listed = subprocess.run(
+        ["tasklist", "/FI", "IMAGENAME eq tailscale-ipn.exe", "/NH"],
+        capture_output=True,
+        text=True,
+        creationflags=flags,
+    )
+    if "tailscale-ipn.exe" in (listed.stdout or "").lower():
+        return
+    gui = Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "Tailscale" / "tailscale-ipn.exe"
+    if gui.is_file():
+        subprocess.Popen([str(gui)], close_fds=True, creationflags=flags)
 
 
 def _print(payload: dict[str, Any]) -> int:
@@ -251,7 +292,8 @@ def main(argv: list[str] | None = None) -> int:
         return _print(dump_payload(args))
 
     if args.cmd == "pages":
-        return _print(pages_payload(page_list(), page_ids()))
+        visible = pages_for_host(socket.gethostname())
+        return _print(pages_payload(visible, [page["id"] for page in visible]))
 
     if args.cmd == "switch":
         if is_system(args.page):
@@ -380,6 +422,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "launch":
         log_path = Path(__file__).resolve().parent / "launch-debug.log"
+        try:
+            from boot_start import keep_tray_boot
+
+            keep_tray_boot()
+        except Exception:
+            pass
+        _ensure_tailscale_service()
         try:
             from app import run_window
 

@@ -14,9 +14,14 @@ from usage import load_usage
 GROK = Path.home() / ".grok"
 INVENTORY = GROK / "resource-list" / "inventory.json"
 HUB = "http://127.0.0.1:8765/healthz"
-PI = "http://192.168.1.235:8870/"
-BUTLER = "http://192.168.1.235:8880/healthz"
-VOICE = "http://192.168.1.235:8000/api/health"
+# The Pi stays up on the tailnet. The LAN addresses cover a computer on that wire.
+_PI_HOSTS = ("100.83.70.107", "192.168.50.235", "192.168.1.235")
+PI_URLS = tuple(f"http://{host}:8870/" for host in _PI_HOSTS)
+BUTLER_URLS = tuple(f"http://{host}:8880/healthz" for host in _PI_HOSTS)
+VOICE_URLS = tuple(f"http://{host}:8000/api/health" for host in _PI_HOSTS)
+PI = PI_URLS[0]
+BUTLER = BUTLER_URLS[0]
+VOICE = VOICE_URLS[0]
 BOT_EXE = "Grok Bot.exe"
 
 
@@ -28,6 +33,26 @@ def _http(url: str, timeout: int = 4) -> dict[str, Any]:
             return {"ok": ok, "url": url, "status": getattr(resp, "status", 200), "body": body}
     except Exception as exc:
         return {"ok": False, "url": url, "status": 0, "body": str(exc)}
+
+
+def _http_first(urls: tuple[str, ...] | list[str], timeout: int = 3) -> dict[str, Any]:
+    """First address that answers. A miss is down, not an unchecked skip."""
+    last = {"ok": False, "url": urls[0] if urls else "", "status": 0, "body": "no address"}
+    for url in urls:
+        row = _http(url, timeout=timeout)
+        if row.get("ok"):
+            return row
+        last = row
+    return last
+
+
+def watch_probe(local_file: bool, pi: dict[str, Any], path: str) -> dict[str, Any]:
+    """Watch is the local orchestrator, or the Pi source it guards when that file is absent."""
+    if local_file:
+        return {"ok": True, "path": path}
+    if pi.get("skipped"):
+        return {"ok": None, "skipped": True, "path": path}
+    return {"ok": bool(pi.get("ok")), "path": path, "via": "pi" if pi.get("ok") else "missing"}
 
 
 def _no_console() -> dict[str, int]:
@@ -59,9 +84,12 @@ def _grok_bot_probe() -> dict[str, Any]:
     silvia = GROK / "silvia"
     if str(silvia) not in sys.path:
         sys.path.insert(0, str(silvia))
-    from hosting import load_config, probe_grok_bot  # shipped Silvia host probe
+    try:
+        from hosting import load_config, probe_grok_bot  # shipped Silvia host probe
 
-    rec = probe_grok_bot(load_config())
+        rec = probe_grok_bot(load_config())
+    except Exception:
+        rec = _http("https://desktop-aqoetjb.tail69d8db.ts.net/healthz", timeout=4)
     if "process" not in rec:
         rec["process"] = _bot_running()
     rec.setdefault("exe", r"C:\Users\Irika\AppData\Local\Programs\Grok Bot\Grok Bot.exe")
@@ -105,9 +133,12 @@ def load_source_bus() -> dict[str, Any]:
     bus_dir = GROK / "source-bus"
     if str(bus_dir) not in sys.path:
         sys.path.insert(0, str(bus_dir))
-    from bus import open_work  # shipped source-bus
+    try:
+        from bus import open_work  # shipped source-bus
 
-    rec = open_work(limit=50)
+        rec = open_work(limit=50)
+    except Exception as exc:
+        return {"ok": False, "open_count": 0, "open": [], "path": str(bus_dir / "__main__.py"), "body": type(exc).__name__}
     return {
         "ok": bool(rec.get("ok")),
         "open_count": int(rec.get("open_count") or 0),
@@ -131,9 +162,9 @@ def load_probes(*, http: bool = True) -> dict[str, Any]:
     """
     if http:
         hub = _http(HUB)
-        pi = _http(PI)
-        butler = _http(BUTLER)
-        voice = _http(VOICE)
+        pi = _http_first(PI_URLS)
+        butler = _http_first(BUTLER_URLS)
+        voice = _http_first(VOICE_URLS)
         bot = _grok_bot_probe()
         bus = load_source_bus()
     else:
@@ -146,14 +177,14 @@ def load_probes(*, http: bool = True) -> dict[str, Any]:
     pi["label"] = "Source presence"
     butler["label"] = "Silvia butler"
     voice["label"] = "Silvia voice"
-    orch = (GROK / "orchestrator" / "__main__.py").is_file()
+    watch_path = GROK / "orchestrator" / "__main__.py"
     return {
         "mempalace.hub": hub,
         "grok.bot": bot,
         "pi.lan": pi,
         "silvia.butler": butler,
         "silvia.voice": voice,
-        "orchestrator": {"ok": orch, "path": str(GROK / "orchestrator" / "__main__.py")},
+        "orchestrator": watch_probe(watch_path.is_file(), pi, str(watch_path)),
         "cli.money_loop": _file_probe("money-loop/__main__.py"),
         "cli.steam_lan": _file_probe("steam-lan-host-check/SteamLanHostCheck.ps1"),
         "app.silvia_android": _file_probe("silvia-android/__main__.py"),

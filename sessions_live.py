@@ -15,6 +15,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import queue
 import socket
 import subprocess
 import sys
@@ -305,6 +306,37 @@ def live_sessions(path: Path | None = None, *, grok_home: Path | None = None) ->
     return _keep_original_rows(kept)
 
 
+def stop_live_session(session_id: str) -> bool:
+    """End the running grok process for this session id. The transcript stays."""
+    target = str(session_id or "").strip()
+    if not target:
+        return False
+    for row in live_sessions():
+        if str(row.get("session_id") or "") != target:
+            continue
+        pid = row.get("pid")
+        if not pid:
+            return False
+        proc = subprocess.run(
+            ["taskkill", "/PID", str(int(pid)), "/F"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            **_no_window(),
+        )
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip().replace("\n", " ")[:180]
+        try:
+            log = Path.home() / ".grok" / "silvia-dashboard" / "remote-sessions.log"
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(f"{stamp} taskkill {pid} code={proc.returncode} {detail}\n")
+        except OSError:
+            pass
+        return proc.returncode == 0
+    return False
+
+
 def session_history(
     grok_home: Path | None = None,
     *,
@@ -517,6 +549,7 @@ def device_sections(
             {
                 "id": device_id,
                 "hostname": host,
+                "roster_name": name,
                 "label": f"{name} · {host}" if name and name.lower() != host.lower() else host,
                 "local": local,
                 "launcher": str(alpha_launcher_path()) if local else "",
@@ -754,29 +787,54 @@ class _Started:
 
 
 def _hide_process_windows(pid: int) -> None:
-    """SW_HIDE every window of a background copy. Do not activate any of them."""
+    """Park a background copy off-screen. Do not activate it.
+
+    SW_HIDE leaves no pixels for the remote picture. An off-screen window
+    stays off the owner's desktop and can still be photographed.
+    """
     if os.name != "nt" or pid <= 0:
         return
+    pids: set[int] = set()
+    current = int(pid)
+    for _ in range(8):
+        if current <= 0 or current in pids:
+            break
+        pids.add(current)
+        current = _parent_pid(current)
     user32 = _user32()
     enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = (enum_proc, wintypes.LPARAM)
     user32.EnumWindows.restype = wintypes.BOOL
     user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
-    user32.ShowWindow.restype = wintypes.BOOL
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    )
+    user32.SetWindowPos.restype = wintypes.BOOL
     found: list[Any] = []
 
     def _enum(hwnd: Any, _lparam: Any) -> bool:
         proc_id = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
-        if int(proc_id.value) == int(pid):
+        if int(proc_id.value) not in pids:
+            return True
+        cls = ctypes.create_unicode_buffer(160)
+        user32.GetClassNameW(hwnd, cls, 160)
+        if cls.value in {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"}:
             found.append(hwnd)
         return True
 
     user32.EnumWindows(enum_proc(_enum), 0)
+    flags = 0x0004 | 0x0010 | 0x0040
     for hwnd in found:
-        user32.ShowWindow(hwnd, 0)
+        user32.SetWindowPos(hwnd, None, -32000, -32000, 1100, 700, flags)
 
 
 def _after_launch(previous_window: int, background: bool, pid: int = 0) -> None:
@@ -1162,7 +1220,7 @@ def write_console_input(pid: int, text: str) -> None:
                 text=True,
                 check=False,
                 timeout=20,
-                creationflags=0x00000008,
+                creationflags=0x08000000,
             )
         except subprocess.TimeoutExpired as exc:
             raise OSError("console relay timed out") from exc
@@ -1255,7 +1313,7 @@ def write_console_plain(pid: int, text: str) -> None:
                 text=True,
                 check=False,
                 timeout=20,
-                creationflags=0x00000008,
+                creationflags=0x08000000,
             )
         except subprocess.TimeoutExpired as exc:
             raise OSError("console text timed out") from exc
@@ -1289,7 +1347,7 @@ def write_console_chord(pid: int, virtual_key: int, character: str, control: int
                 text=True,
                 check=False,
                 timeout=20,
-                creationflags=0x00000008,
+                creationflags=0x08000000,
             )
         except subprocess.TimeoutExpired as exc:
             raise OSError("console chord timed out") from exc
@@ -1391,7 +1449,7 @@ class _CharInfo(ctypes.Structure):
     _fields_ = [("UnicodeChar", wintypes.WCHAR), ("Attributes", wintypes.WORD)]
 
 
-def _attached_call(pid: int, action: str) -> subprocess.CompletedProcess[bytes]:
+def _attached_call(pid: int, action: str, timeout: float = 20) -> subprocess.CompletedProcess[bytes]:
     """Run one console action in a process that is free to AttachConsole."""
     env = os.environ.copy()
     env["SILVIA_CONSOLE_RELAY"] = "1"
@@ -1409,8 +1467,8 @@ def _attached_call(pid: int, action: str) -> subprocess.CompletedProcess[bytes]:
         env=env,
         capture_output=True,
         check=False,
-        timeout=20,
-        creationflags=0x00000008,
+        timeout=timeout,
+        creationflags=0x08000000,
     )
 
 
@@ -1517,12 +1575,12 @@ def show_session_console(pid: int) -> int:
     return int(text or "0")
 
 
-def console_screen_text(pid: int) -> str:
+def console_screen_text(pid: int, timeout: float = 20) -> str:
     """Visible characters on the original Grok TUI. Does not read updates.jsonl."""
     if os.environ.get("SILVIA_CONSOLE_RELAY") == "1":
         return _console_action("screen", pid).decode("utf-8", "replace")
     try:
-        completed = _attached_call(pid, "screen")
+        completed = _attached_call(pid, "screen", timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise OSError("console screen read timed out") from exc
     if completed.returncode != 0:
@@ -1557,13 +1615,16 @@ def _ppm_is_blank(ppm: bytes) -> bool:
         seen += 1
         if max(body[index], body[index + 1], body[index + 2]) > 60:
             lit += 1
-    return seen == 0 or (lit / seen) < 0.01
+    # One short line of console text lights only a few samples in a thousand.
+    return seen == 0 or (lit / seen) < 0.0004
 
 
 def _ppm_from_screen_text(text: str) -> bytes:
     """Draw console text when the window bitmap itself is black."""
-    from PIL import Image, ImageDraw, ImageFont
-
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return _ppm_text_gdi(text)
     width, height = 960, 540
     image = Image.new("RGB", (width, height), (28, 28, 28))
     draw = ImageDraw.Draw(image)
@@ -1571,6 +1632,95 @@ def _ppm_from_screen_text(text: str) -> bytes:
     font = ImageFont.truetype(str(font_path), 15) if font_path.is_file() else ImageFont.load_default()
     draw.text((12, 10), text[:8000], fill=(232, 232, 232), font=font)
     return f"P6\n{width} {height}\n255\n".encode("ascii") + image.tobytes()
+
+
+def _ppm_text_gdi(text: str) -> bytes:
+    """Draw console text with Windows text, when the image library is absent."""
+    width, height = 960, 540
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+    user32.GetDC.argtypes = (wintypes.HWND,)
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.FillRect.argtypes = (wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH)
+    user32.FillRect.restype = ctypes.c_int
+    user32.DrawTextW.argtypes = (wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT)
+    user32.DrawTextW.restype = ctypes.c_int
+    gdi.CreateCompatibleDC.argtypes = (wintypes.HDC,)
+    gdi.CreateCompatibleDC.restype = wintypes.HDC
+    gdi.CreateCompatibleBitmap.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
+    gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi.SelectObject.argtypes = (wintypes.HDC, wintypes.HGDIOBJ)
+    gdi.SelectObject.restype = wintypes.HGDIOBJ
+    gdi.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
+    gdi.DeleteObject.restype = wintypes.BOOL
+    gdi.DeleteDC.argtypes = (wintypes.HDC,)
+    gdi.DeleteDC.restype = wintypes.BOOL
+    gdi.CreateSolidBrush.argtypes = (wintypes.DWORD,)
+    gdi.CreateSolidBrush.restype = wintypes.HBRUSH
+    gdi.CreateFontW.argtypes = (
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+    )
+    gdi.CreateFontW.restype = wintypes.HFONT
+    gdi.SetBkMode.argtypes = (wintypes.HDC, ctypes.c_int)
+    gdi.SetBkMode.restype = ctypes.c_int
+    gdi.SetTextColor.argtypes = (wintypes.HDC, wintypes.DWORD)
+    gdi.SetTextColor.restype = wintypes.DWORD
+    gdi.GetDIBits.argtypes = (
+        wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+    )
+    gdi.GetDIBits.restype = ctypes.c_int
+    screen = user32.GetDC(0)
+    mem = gdi.CreateCompatibleDC(screen)
+    bitmap = gdi.CreateCompatibleBitmap(screen, width, height)
+    old = gdi.SelectObject(mem, bitmap)
+    brush = gdi.CreateSolidBrush(0x001C1C1C)
+    font = gdi.CreateFontW(18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Consolas")
+    try:
+        area = wintypes.RECT(0, 0, width, height)
+        user32.FillRect(mem, ctypes.byref(area), brush)
+        gdi.SelectObject(mem, font)
+        gdi.SetBkMode(mem, 1)
+        gdi.SetTextColor(mem, 0x00E8E8E8)
+        area = wintypes.RECT(12, 10, width - 12, height - 10)
+        user32.DrawTextW(mem, str(text or "")[:8000], -1, ctypes.byref(area), 0x10 | 0x800)
+
+        class _BitmapInfoHeader(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", ctypes.c_long),
+                ("biHeight", ctypes.c_long),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", ctypes.c_long),
+                ("biYPelsPerMeter", ctypes.c_long),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        header = _BitmapInfoHeader()
+        header.biSize = ctypes.sizeof(_BitmapInfoHeader)
+        header.biWidth = width
+        header.biHeight = height
+        header.biPlanes = 1
+        header.biBitCount = 32
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        if gdi.GetDIBits(mem, bitmap, 0, height, pixels, ctypes.byref(header), 0) == 0:
+            raise OSError(ctypes.get_last_error() or 1)
+    finally:
+        gdi.SelectObject(mem, old)
+        gdi.DeleteObject(font)
+        gdi.DeleteObject(brush)
+        gdi.DeleteObject(bitmap)
+        gdi.DeleteDC(mem)
+        user32.ReleaseDC(0, screen)
+    return f"P6\n{width} {height}\n255\n".encode("ascii") + _rgb_from_dib(pixels.raw, width, height)
 
 
 def _window_class(user32: Any, hwnd: int) -> str:
@@ -1599,8 +1749,28 @@ def _picture_hwnd(user32: Any, hwnd: int) -> int:
     return hwnd
 
 
+def _ensure_window_size(user32: Any, hwnd: int) -> None:
+    """Give a zero-size session window a client area without activating it."""
+    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    )
+    user32.SetWindowPos.restype = wintypes.BOOL
+    # SW_SHOWNA, then SW_RESTORE if the window is minimized. NOACTIVATE | NOZORDER.
+    user32.ShowWindow(hwnd, 8)
+    user32.SetWindowPos(hwnd, 0, 40, 40, 1000, 700, 0x0010 | 0x0004 | 0x0200)
+    user32.ShowWindow(hwnd, 9)
+
+
 def _ppm_of_window(user32: Any, gdi: Any, hwnd: int) -> bytes:
-    """One PPM image of the session client area. Does not move, focus, or resize it."""
+    """One PPM image of the session client area. A zero-size window is shown without activating it."""
     hwnd = _picture_hwnd(user32, hwnd)
     user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     user32.GetClientRect.restype = wintypes.BOOL
@@ -1609,6 +1779,12 @@ def _ppm_of_window(user32: Any, gdi: Any, hwnd: int) -> bytes:
         raise OSError(ctypes.get_last_error() or 1)
     width = int(client.right - client.left)
     height = int(client.bottom - client.top)
+    if width < 2 or height < 2:
+        _ensure_window_size(user32, hwnd)
+        if not user32.GetClientRect(hwnd, ctypes.byref(client)):
+            raise OSError(ctypes.get_last_error() or 1)
+        width = int(client.right - client.left)
+        height = int(client.bottom - client.top)
     if width < 2 or height < 2:
         raise OSError("the Grok window has no visible size")
     source_dc = user32.GetDC(None if _window_class(user32, hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS" else hwnd)
@@ -1634,7 +1810,10 @@ def _ppm_of_window(user32: Any, gdi: Any, hwnd: int) -> bytes:
             wintypes.DWORD,
         )
         gdi.BitBlt.restype = wintypes.BOOL
-        use_full = _window_class(user32, hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS"
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        hidden = not bool(user32.IsWindowVisible(hwnd))
+        use_full = hidden or _window_class(user32, hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS"
         if use_full:
             # The terminal surface is not in the window DC. Flag 2 renders it
             # and, unlike ShowWindow, does not pull the session forward.
@@ -1677,19 +1856,47 @@ def _ppm_of_window(user32: Any, gdi: Any, hwnd: int) -> bytes:
         gdi.DeleteDC(mem_dc)
         release = None if _window_class(user32, hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS" else hwnd
         user32.ReleaseDC(release, hdc_window)
-    rgb = bytearray(width * height * 3)
-    source = pixels.raw
-    for y in range(height):
-        src_row = (height - 1 - y) * width * 4
-        dst_row = y * width * 3
-        for x in range(width):
-            src = src_row + x * 4
-            dst = dst_row + x * 3
-            rgb[dst] = source[src + 2]
-            rgb[dst + 1] = source[src + 1]
-            rgb[dst + 2] = source[src]
     header_text = f"P6\n{width} {height}\n255\n".encode("ascii")
-    return header_text + bytes(rgb)
+    return header_text + _rgb_from_dib(pixels.raw, width, height)
+
+
+def _remote_failure_is_final(message: str) -> bool:
+    """True when another attempt cannot make this picture connect."""
+    text = str(message or "").casefold()
+    return any(
+        part in text
+        for part in (
+            "that session is not open",
+            "blocked",
+            "update-required",
+            "not-family",
+            "bad-session-id",
+            "rejected",
+        )
+    )
+
+
+def _rgb_from_dib(source: bytes | bytearray, width: int, height: int) -> bytes:
+    """Top-down RGB from a bottom-up 32-bit BGRA bitmap."""
+    count = width * height
+    raw = bytes(source[: count * 4])
+    try:
+        from PIL import Image
+
+        image = Image.frombytes("RGBA", (width, height), raw, "raw", "BGRA", 0, -1)
+        return image.convert("RGB").tobytes()
+    except Exception:
+        rgb = bytearray(count * 3)
+        for y in range(height):
+            src_row = (height - 1 - y) * width * 4
+            dst_row = y * width * 3
+            for x in range(width):
+                src = src_row + x * 4
+                dst = dst_row + x * 3
+                rgb[dst] = raw[src + 2]
+                rgb[dst + 1] = raw[src + 1]
+                rgb[dst + 2] = raw[src]
+        return bytes(rgb)
 
 
 def _write_mirror(payload: bytes) -> None:
@@ -1764,12 +1971,16 @@ def _visible_session_hwnd(pid: int) -> int:
         current = _parent_pid(current)
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.IsWindowVisible.restype = wintypes.BOOL
-    found: list[tuple[int, int]] = []
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    found: list[tuple[int, int, int]] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
-            return True
+        # A background session is hidden. It still has a console, and the
+        # remote picture is the only place that session is seen.
         cls = ctypes.create_unicode_buffer(160)
         user32.GetClassNameW(hwnd, cls, 160)
         if cls.value not in {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"}:
@@ -1778,21 +1989,22 @@ def _visible_session_hwnd(pid: int) -> int:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
         if int(owner.value) not in pids:
             return True
+        visible = 0 if user32.IsWindowVisible(hwnd) else 1
         rank = 0 if cls.value == "ConsoleWindowClass" else 1
-        found.append((rank, int(hwnd)))
+        found.append((visible, rank, int(hwnd)))
         return True
 
     user32.EnumWindows(_cb, 0)
     if not found:
         return 0
     found.sort()
-    return found[0][1]
+    return found[0][2]
 
 
 MIRROR_INTERVAL_S = 0.2
-REMOTE_MIRROR_INTERVAL_S = 0.1
+REMOTE_MIRROR_INTERVAL_S = 0.033
 REMOTE_MIRROR_MAX_WIDTH = 640
-REMOTE_POLL_MS = 100
+REMOTE_POLL_MS = 33
 
 
 def scale_ppm(ppm: bytes, max_width: int) -> bytes:
@@ -1857,13 +2069,47 @@ def ppm_from_png(png: bytes) -> bytes:
     return f"P6\n{width} {height}\n255\n".encode("ascii") + image.tobytes()
 
 
-def serve_console_mirror(
-    pid: int,
-    interval: float = MIRROR_INTERVAL_S,
-    max_width: int = 0,
-    compress: bool = False,
-) -> None:
-    """Write PPM frames of the original Grok window to stdout. Does not show it."""
+def frame_from_text(text: str, *, compress: bool = False, max_width: int = 0) -> bytes:
+    """One picture of console text. Used when the session window cannot be photographed."""
+    frame = _ppm_from_screen_text(text or "The session is open. Its window has no picture yet.")
+    if max_width > 0:
+        frame = scale_ppm(frame, max_width)
+    if compress:
+        try:
+            frame = png_from_ppm(frame)
+        except Exception:
+            pass
+    return frame
+
+
+def _serve_text_frames(pid: int, pace: float, max_width: int, compress: bool) -> None:
+    """Keep a picture stream alive from the console text when no window can be captured."""
+    if sys.stdout is None or not hasattr(sys.stdout, "buffer"):
+        raise OSError("the mirror has no stdout pipe")
+    while True:
+        started = time.perf_counter()
+        try:
+            text = console_screen_text(int(pid), timeout=3)
+        except OSError as exc:
+            text = f"The session text could not be read: {exc}"
+        if not str(text).strip():
+            text = "The session is open. Its window has no picture yet."
+        frame = frame_from_text(str(text), compress=compress, max_width=max_width)
+        try:
+            _write_mirror(len(frame).to_bytes(4, "little") + frame)
+        except Exception:
+            return
+        remain = pace - (time.perf_counter() - started)
+        if remain > 0:
+            time.sleep(remain)
+
+
+def _serve_window_frames(pid: int, interval: float, max_width: int, compress: bool) -> None:
+    """Photograph one session window. Return when that window cannot be photographed.
+
+    This runs in its own process. PrintWindow can crash natively, and that
+    crash must not be the process that owns the picture stream.
+    """
     pace = interval if interval > 0 else MIRROR_INTERVAL_S
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -1901,19 +2147,13 @@ def serve_console_mirror(
         wintypes.UINT,
     )
     gdi.GetDIBits.restype = ctypes.c_int
+    # AttachConsole can sit forever when the session has no console the
+    # mirror is allowed to join. A visible window can be photographed
+    # without joining it. No window falls back to the console text.
     kernel.FreeConsole()
-    attached = bool(kernel.AttachConsole(int(pid)))
-    hwnd = int(kernel.GetConsoleWindow() or 0) if attached else 0
-    if hwnd == 0:
-        hwnd = _visible_session_hwnd(int(pid))
-    if hwnd == 0:
-        if attached:
-            kernel.FreeConsole()
-        raise OSError(ctypes.get_last_error() or 1, "the original session has no Grok window")
-    if sys.stdout is None or not hasattr(sys.stdout, "buffer"):
-        if attached:
-            kernel.FreeConsole()
-        raise OSError("the mirror has no stdout pipe")
+    hwnd = _visible_session_hwnd(int(pid))
+    if hwnd == 0 or sys.stdout is None or not hasattr(sys.stdout, "buffer"):
+        return
     user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
     user32.GetAncestor.restype = wintypes.HWND
     hwnd = _picture_hwnd(user32, hwnd)
@@ -1921,15 +2161,18 @@ def serve_console_mirror(
     try:
         _write_mirror(b"HWND" + int(root).to_bytes(8, "little"))
         while True:
+            started = time.perf_counter()
             try:
                 frame = _ppm_of_window(user32, gdi, hwnd)
                 if max_width > 0:
                     frame = scale_ppm(frame, max_width)
                 if compress:
                     frame = png_from_ppm(frame)
-            except Exception:
-                # One missed capture used to kill the mirror and leave the copy black.
+            except Exception as exc:
+                # No client area, or a capture error. Leave the picture to the parent.
                 traceback.print_exc()
+                if "no visible size" in str(exc):
+                    return
                 time.sleep(pace)
                 continue
             try:
@@ -1937,9 +2180,193 @@ def serve_console_mirror(
             except Exception:
                 traceback.print_exc()
                 return
-            time.sleep(pace)
+            remain = pace - (time.perf_counter() - started)
+            if remain > 0:
+                time.sleep(remain)
     finally:
         kernel.FreeConsole()
+
+
+def _plain_ppm() -> bytes:
+    """A visible picture that does not need the image library."""
+    width, height = 960, 180
+    dark = bytes((28, 28, 28)) * width
+    lit = bytes((232, 232, 232)) * width
+    rows = bytearray()
+    for y in range(height):
+        rows += lit if 24 <= y < 72 else dark
+    return f"P6\n{width} {height}\n255\n".encode("ascii") + bytes(rows)
+
+
+def _opening_frame(compress: bool) -> bytes:
+    frame = _plain_ppm()
+    if not compress:
+        return frame
+    try:
+        return png_from_ppm(frame)
+    except Exception:
+        return frame
+
+
+def _mirror_note(text: str) -> None:
+    try:
+        path = Path(__file__).resolve().parent / "file-share" / "mirror-trace.txt"
+        path.write_text(str(text)[-2000:], encoding="utf-8")
+    except Exception:
+        return
+
+
+def _mirror_python() -> str:
+    """A console Python. pythonw has no stdout for the picture stream."""
+    python = sys.executable
+    exe = Path(python)
+    if exe.name.lower() in {"pythonw.exe", "pyw.exe"}:
+        sibling = exe.with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return python
+
+
+def _pump_capture(proc: Any, pace: float) -> None:
+    """Forward one capture process until it ends or stays silent."""
+    found: queue.Queue[bytes | None] = queue.Queue()
+
+    def read() -> None:
+        try:
+            stream = getattr(proc, "stdout", None)
+            while stream is not None:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                found.put(chunk)
+        except Exception:
+            pass
+        found.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    started = time.perf_counter()
+    pending = b""
+    got_frame = False
+
+    def consume(chunk: bytes) -> None:
+        nonlocal pending, got_frame
+        pending += chunk
+        while True:
+            if len(pending) < 4:
+                return
+            if pending[:4] == b"HWND":
+                if len(pending) < 12:
+                    return
+                pending = pending[12:]
+                continue
+            size = int.from_bytes(pending[:4], "little")
+            if size <= 0 or size > 40_000_000 or len(pending) < 4 + size:
+                return
+            got_frame = True
+            pending = pending[4 + size :]
+
+    while True:
+        try:
+            chunk = found.get(timeout=max(pace, 0.2))
+        except queue.Empty:
+            if proc.poll() is not None or (not got_frame and time.perf_counter() - started > 6):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return
+            continue
+        if chunk is None:
+            return
+        consume(chunk)
+        try:
+            _write_mirror(chunk)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            return
+
+
+def _write_text_picture(pid: int, max_width: int, compress: bool) -> bool:
+    """One picture of the console text. False when the stream itself is gone."""
+    try:
+        text = console_screen_text(int(pid), timeout=3)
+    except OSError as exc:
+        text = f"The session text could not be read: {exc}"
+    if not str(text).strip():
+        text = "The session is open. Its window has no picture yet."
+    try:
+        frame = frame_from_text(str(text), compress=compress, max_width=max_width)
+    except Exception as exc:
+        _mirror_note(f"text picture failed: {exc}")
+        frame = _opening_frame(compress)
+    try:
+        _write_mirror(len(frame).to_bytes(4, "little") + frame)
+    except Exception as exc:
+        _mirror_note(f"mirror write failed: {exc}")
+        return False
+    return True
+
+
+def serve_console_mirror(
+    pid: int,
+    interval: float = MIRROR_INTERVAL_S,
+    max_width: int = 0,
+    compress: bool = False,
+) -> None:
+    """Write pictures of one Grok session to stdout. Does not show the window.
+
+    The first picture is text, so a viewer is never left on an empty stream.
+    Window capture runs in a child. When that child ends or crashes, this
+    process keeps sending the console text.
+    """
+    pace = interval if interval > 0 else MIRROR_INTERVAL_S
+    print("mirror-start", file=sys.stderr, flush=True)
+    _mirror_note(f"exe={sys.executable}\nstdout={sys.stdout!r}")
+    if sys.stdout is None or not hasattr(sys.stdout, "buffer"):
+        _mirror_note(f"no stdout exe={sys.executable}")
+        return
+    try:
+        opening = _opening_frame(compress)
+        _write_mirror(len(opening).to_bytes(4, "little") + opening)
+    except Exception as exc:
+        _mirror_note(f"opening failed: {exc}")
+        return
+    while True:
+        begun = time.perf_counter()
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    _mirror_python(),
+                    "-c",
+                    "import sys; from sessions_live import _serve_window_frames; "
+                    "_serve_window_frames(int(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]), bool(int(sys.argv[4])))",
+                    str(int(pid)),
+                    str(pace),
+                    str(int(max_width)),
+                    "1" if compress else "0",
+                ],
+                cwd=str(Path(__file__).resolve().parent),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+        except Exception:
+            proc = None
+        if proc is not None and proc.stdout is not None:
+            _pump_capture(proc, pace)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if not _write_text_picture(int(pid), max_width, compress):
+            return
+        # A capture that dies at once is a window we cannot photograph.
+        # Wait before starting another one. A capture that ran is tried again soon.
+        time.sleep(5.0 if time.perf_counter() - begun < 0.5 else max(pace, 1.0))
 
 
 class SessionPopout:
@@ -2151,13 +2578,26 @@ class SessionPopout:
 
         try:
             reader = open_watch(self._remote_ip, self.session_id)
-        except OSError as exc:
+        except Exception as exc:
             from dashboard_debug import note
 
             note("picture-failed", str(exc))
-            self._remote_connect_started = False
-            self._remote_retry_at = time.monotonic() + 1.0
-            message = f"This computer did not show the picture: {exc}"
+            # A closed session, a block, or a refused picture will not change
+            # on the next second. Retrying those fills the log and never connects.
+            if _remote_failure_is_final(str(exc)):
+                self._remote_connect_started = True
+                self._remote_retry_at = 0
+                self._remote_fails = 0
+            else:
+                fails = int(getattr(self, "_remote_fails", 0)) + 1
+                self._remote_fails = fails
+                self._remote_connect_started = False
+                self._remote_retry_at = time.monotonic() + min(15.0, float(2 ** min(fails, 4)))
+            detail = str(exc).casefold()
+            if "timed out" in detail or "timeout" in detail:
+                message = f"{self._remote_ip} did not answer. The picture tries again when that computer is reachable."
+            else:
+                message = f"This computer did not show the picture: {exc}"
 
             def fail() -> None:
                 if not self._closed:
@@ -2176,6 +2616,7 @@ class SessionPopout:
         from dashboard_debug import note
 
         note("picture-connected", self.session_id)
+        self._remote_fails = 0
         self._remote_reader = reader
         self._mirror_stdout = reader
         self._mirror_thread = threading.Thread(target=self._read_mirror, daemon=True)
@@ -2189,7 +2630,12 @@ class SessionPopout:
                 return
             stream = mirror.stdout
         while True:
-            header = stream.read(4)
+            try:
+                header = stream.read(4)
+            except OSError:
+                if self._remote_ip:
+                    self._arm_remote_reconnect("the picture stream stalled")
+                return
             if len(header) < 4:
                 if self._remote_ip:
                     self._arm_remote_reconnect("the picture stream ended")
@@ -2434,7 +2880,15 @@ class SessionPopout:
             if self._frame_path is None or self._frame_path.suffix != suffix:
                 self._frame_path = Path(os.environ.get("TEMP", ".")) / f"silvia-session-{self.session_id}{suffix}"
             self._frame_path.write_bytes(frame)
-            self._photo = tk.PhotoImage(file=str(self._frame_path))
+            try:
+                self._photo = tk.PhotoImage(file=str(self._frame_path))
+            except Exception:
+                if not frame.startswith(b"\x89PNG"):
+                    raise
+                ppm = ppm_from_png(frame)
+                self._frame_path = self._frame_path.with_suffix(".ppm")
+                self._frame_path.write_bytes(ppm)
+                self._photo = tk.PhotoImage(file=str(self._frame_path))
             view.configure(image=self._photo)
             self._shown = frame
             size = (int(self._photo.width()), int(self._photo.height()))

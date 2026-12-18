@@ -151,6 +151,8 @@ def test_escape_paths_are_not_program_files():
     assert not dashboard_update.allowed_rel("auth.json")
     assert not dashboard_update.allowed_rel("state/token-history.json")
     assert not dashboard_update.allowed_rel("update-applied.json")
+    assert not dashboard_update.allowed_rel("file-share/note.py")
+    assert not dashboard_update.allowed_rel("windows-login.json")
 
 
 def _serve(tmp_path: Path):

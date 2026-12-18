@@ -15,6 +15,23 @@ def test_phone_icon_is_the_purple_ring():
     assert image.getpixel((54, 30)) == (0xF4, 0xE8, 0xFF, 255)
 
 
+def test_an_off_boot_switch_stays_off():
+    from boot_start import keep_tray_boot
+    import boot_start
+
+    calls = []
+    original_enabled = boot_start.enabled
+    original_set = boot_start.set_enabled
+    boot_start.enabled = lambda: False
+    boot_start.set_enabled = lambda on: calls.append(on)
+    try:
+        assert keep_tray_boot() is False
+        assert calls == []
+    finally:
+        boot_start.enabled = original_enabled
+        boot_start.set_enabled = original_set
+
+
 def test_launch_command_is_hidden_pythonw():
     command = launch_command()
     assert "pythonw.exe" in command.lower()

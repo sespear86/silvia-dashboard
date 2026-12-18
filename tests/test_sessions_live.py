@@ -29,6 +29,9 @@ EXPECTED_PAGES = [
     "task-view",
     "sessions",
     "commands",
+    "family-pack",
+    "files",
+    "projects",
 ]
 
 
@@ -997,6 +1000,9 @@ def test_launch_window_lists_sessions_and_does_not_open_a_popout():
             "task-view": "Task view",
             "sessions": "Sessions",
             "commands": "Commands",
+            "family-pack": "Family Pack",
+            "files": "Files",
+            "projects": "Projects",
         }
         assert list(app.nav_buttons) == list(expected)
         for pid, title in expected.items():
