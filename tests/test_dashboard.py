@@ -744,7 +744,9 @@ def test_window_paints_notes_command_section():
             "Live diagrams",
             "Task view",
         ]
-        assert page_buttons[-1] == "Commands"
+        assert "Commands" in page_buttons
+        # Family Pack, Files, and Projects follow Commands on this PC.
+        assert page_buttons[-1] == "Projects"
         commands_btn = app.nav_buttons["commands"]
         assert commands_btn.cget("text") == "Commands"
         assert commands_btn.winfo_ismapped()

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import tempfile
 import subprocess
 import sys
 import time
@@ -35,26 +37,44 @@ EXPECTED_PAGES = [
 ]
 
 
-def _grok_pids() -> list[int]:
-    completed = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "Get-Process grok -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+@pytest.fixture(scope="module", autouse=True)
+def _grok_process_present():
+    """These tests need one running grok.exe. When none is running, start a stand-in.
+
+    The stand-in is this Python copied as grok.exe and left idle. It is stopped
+    when the module finishes. A real grok.exe that is already running is used as is.
+    """
+    from sessions_live import _process_rows
+
+    if any(name.lower() == "grok.exe" for _pid, _parent, name in _process_rows()):
+        yield
+        return
+    folder = Path(tempfile.mkdtemp(prefix="silvia-test-grok-"))
+    stand_in = folder / "grok.exe"
+    shutil.copy2(sys.executable, stand_in)
+    proc = subprocess.Popen(
+        [str(stand_in), "-c", "import time; time.sleep(3600)"],
+        creationflags=0x08000000,
     )
-    found: list[int] = []
-    for line in (completed.stdout or "").splitlines():
-        text = line.strip()
-        if text.isdigit():
-            found.append(int(text))
-    return found
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if any(pid == proc.pid for pid, _parent, name in _process_rows() if name.lower() == "grok.exe"):
+                break
+            time.sleep(0.1)
+        yield
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _grok_pids() -> list[int]:
+    # Do not start powershell.exe here. The hidden-helper shim can turn that
+    # launch into a new grok session, and the query then returns no ids.
+    from sessions_live import _process_rows
+
+    return [pid for pid, _parent, name in _process_rows() if name.lower() == "grok.exe"]
 
 
 def _open_state(pid: int) -> str:
@@ -358,7 +378,7 @@ def _session_event(kind: str, **fields: object) -> bytes:
     return (json.dumps(payload) + "\n").encode("utf-8")
 
 
-def _wait_popout(pop, needle: str, timeout: float = 12.0, require_change: bool = False) -> bytes:
+def _wait_popout(pop, needle: str, timeout: float = 30.0, require_change: bool = False) -> bytes:
     """Wait until the original console shows needle and the picture is on screen."""
     from sessions_live import console_screen_text
 
@@ -369,7 +389,9 @@ def _wait_popout(pop, needle: str, timeout: float = 12.0, require_change: bool =
         pop.poll()
         frame = pop.frame_bytes
         try:
-            last = console_screen_text(pop._original_pid)
+            # A console read can stall for a moment while the picture mirror is
+            # attached. Give up early and read again instead of spending the wait.
+            last = console_screen_text(pop._original_pid, timeout=3)
         except OSError as exc:
             last = str(exc)
         photo = pop._photo
@@ -763,9 +785,16 @@ def test_family_devices_are_listed_and_remote_new_session_stays_here(monkeypatch
         _click_hit(app, "device:spear@oregon-symbiosis")
         _click_hit(app, "new-session")
         assert started == []
-        assert asked == [("100.105.49.78", "new-session", "")]
+        # The local session listener also checks this PC for files. That is not a remote ask.
+        # Background threads also record calls here: the local listener checks this PC
+        # for files, and remote session lists refresh each family device. Neither is the ask.
+        remote_asked = [
+            call for call in asked if call[:2] != ("127.0.0.1", "files") and call[1] != "list"
+        ]
+        assert remote_asked == [("100.105.49.78", "new-session", "")]
         assert app._sessions_pathway["device"] == "spear@oregon-symbiosis"
-        assert app._sessions_pathway["text"] == "Asked oregon-symbiosis to open a new session."
+        # The fake device answers ok without a session id, so the id is reported as not ready.
+        assert app._sessions_pathway["text"] == "Asked oregon-symbiosis to open a session. The session id was not ready."
         assert "not on this PC" not in app._sessions_pathway["text"]
         assert app._sessions_pathway["command"] == ""
     finally:
@@ -851,8 +880,15 @@ def test_remote_history_and_picture_stay_on_that_device(monkeypatch: pytest.Monk
         assert started == []
         assert opened and opened[0]["remote_ip"] == "100.105.49.78"
         assert opened[0]["session_id"] == "live1"
-        assert asked == [("100.105.49.78", "resume", "old1")]
-        assert "Asked oregon-symbiosis to resume old1." in app._sessions_pathway["text"]
+        # The local session listener also checks this PC for files. That is not a remote ask.
+        # Background threads also record calls here: the local listener checks this PC
+        # for files, and remote session lists refresh each family device. Neither is the ask.
+        remote_asked = [
+            call for call in asked if call[:2] != ("127.0.0.1", "files") and call[1] != "list"
+        ]
+        assert remote_asked == [("100.105.49.78", "resume", "old1")]
+        # The device answered ok, so the copy of old1 is opened on that device.
+        assert "Opened the copy of old1 on oregon-symbiosis." in app._sessions_pathway["text"]
         assert "not on this PC" not in app._sessions_pathway["text"]
     finally:
         app._pending_session = None
@@ -1149,7 +1185,7 @@ def test_remote_field_queues_sends_and_clears_placeholder(monkeypatch: pytest.Mo
         pop._forward_chord(0x50, "\x10", 0x0008)
         assert chords[-1] == (0x50, "\x10", 0x0008)
         pop._set_draft("from the key")
-        pop._entry.focus_set()
+        pop._entry.focus_force()
         pop.window.update()
         pop._entry.event_generate("<Return>")
         pop.window.update()
@@ -1321,7 +1357,9 @@ def test_remote_picture_stays_open_when_the_other_window_id_is_not_local(
         assert "picture-hwnd" in seen
         assert "kept open" in seen
         assert "picture-closed" not in seen
-        assert calls == [("100.75.223.22", "pic-stay-open")]
+        # The fake stream ends, so the picture reconnects instead of staying blank.
+        # Every watch must still be for this session on the owning device.
+        assert calls and set(calls) == {("100.75.223.22", "pic-stay-open")}
         with dashboard_debug._lock:
             dashboard_debug._lines.clear()
         assert "picture-hwnd" in " ".join(dashboard_debug.recent(20))
@@ -1330,7 +1368,9 @@ def test_remote_picture_stays_open_when_the_other_window_id_is_not_local(
         root.update()
         assert pop.alive()
         assert not pop._closed
-        assert calls == [("100.75.223.22", "pic-stay-open")]
+        # The fake stream ends, so the picture reconnects instead of staying blank.
+        # Every watch must still be for this session on the owning device.
+        assert calls and set(calls) == {("100.75.223.22", "pic-stay-open")}
         pop.close_popout()
         closed = " ".join(dashboard_debug.recent(20))
         assert "picture-closed" in closed

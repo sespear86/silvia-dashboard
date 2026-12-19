@@ -109,7 +109,8 @@ def test_unskipped_probe_path_still_calls_hub_bot_and_bus(monkeypatch):
     monkeypatch.setattr(live, "_grok_bot_probe", bot)
     monkeypatch.setattr(live, "load_source_bus", bus)
     probes = load_probes()
-    assert called["http"] == 4
+    # Hub once, then Pi, butler, and voice on each of the 3 Pi hosts.
+    assert called["http"] == 10
     assert called["bot"] == 1
     assert called["bus"] == 1
     assert probes["grok.bot"]["ok"] is False
@@ -156,7 +157,8 @@ def test_non_overview_dump_still_runs_health_helpers(monkeypatch):
     monkeypatch.setattr(live, "_grok_bot_probe", bot)
     monkeypatch.setattr(live, "load_source_bus", bus)
     body = _cli_module().dump_payload(_ns(page="butler-host"))
-    assert called == {"http": 4, "bot": 1, "bus": 1}
+    # Hub once, then Pi, butler, and voice on each of the 3 Pi hosts.
+    assert called == {"http": 10, "bot": 1, "bus": 1}
     assert body["page"] == "butler-host"
     health = {row["id"]: row for row in body["health"]}
     assert health["mempalace.hub"]["ok"] is False
@@ -356,6 +358,9 @@ def test_usage_dump_contains_note_and_screenshot_splits(tmp_path):
         "Task view",
         "Sessions",
         "Commands",
+        "Family Pack",
+        "Files",
+        "Projects",
     ]
     overview_png = tmp_path / "overview.png"
     shot = render_systems_png(overview_systems(), overview_png)
@@ -441,7 +446,8 @@ def test_health_page_refresh_world_runs_helpers(monkeypatch):
     monkeypatch.setattr(live, "_grok_bot_probe", bot)
     monkeypatch.setattr(live, "load_source_bus", bus)
     world = _cli_module().refresh_world(_ns(), "butler-host")
-    assert called == {"http": 4, "bot": 1, "bus": 1}
+    # Hub once, then Pi, butler, and voice on each of the 3 Pi hosts.
+    assert called == {"http": 10, "bot": 1, "bus": 1}
     assert world["probes"]["mempalace.hub"]["ok"] is False
 
 

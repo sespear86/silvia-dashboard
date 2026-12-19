@@ -17,7 +17,7 @@ Commands the later session must keep working:
 | Command | Role now |
 | --- | --- |
 | `dump` | One-shot JSON snapshot. No `--page` uses layout `live-diagrams-giant-tree`, so the page is Live diagrams. `redirect` is false. `systems` is still attached. |
-| `pages` | One-shot JSON. Seven page ids, plus a navigation target per system. `redirect` is false. |
+| `pages` | One-shot JSON. Thirteen page ids, plus a navigation target per system. `redirect` is false. |
 | `switch` | `--page` of a page id switches page. `--page` of a system id returns that system's detail without a live snapshot. |
 | `inspect` | `--id` of a system id returns that system's detail. Any other id uses `select_entity`. |
 | `launch` | Tk window. No `--page` follows the same default layout, so the window opens on Live diagrams. The Desktop shortcut calls this with no extra arguments. |
@@ -40,6 +40,9 @@ Pages, verbatim, from `world.PAGES`:
 | task-view | Task view |
 | sessions | Sessions |
 | commands | Commands |
+| family-pack | Family Pack |
+| files | Files |
+| projects | Projects |
 
 `page_view` shows every entity on Overview. Butler & Hosting keeps hostlands, silvia-precinct, capabilities, and probes. Memory keeps region `memory-archipelago` and category `Memory`. Catalog keeps `kind == resource`. Orchestrator keeps region `watch-range` and ids `orchestrator` and `cli.orchestrator`. SuperGrok Heavy keeps usage rows and the billing fields. Live diagrams keeps sections `running`, `available`, and `giant`.
 
@@ -85,7 +88,7 @@ Measured target: `C:\Python314\pythonw.exe`. Arguments: `"C:\Users\Irika\.grok\s
 ### Limits in the current source
 
 1. Overview mixes the system list with the catalog game pieces on one scroll. `app._draw_named_game` paints system rows and then every `view_entities` row into the same canvas and one scrollbar.
-2. A plain `dump` and a window open run live HTTP probes before path presence is needed. `live.load_probes` calls `_http` (timeout 4) for MemPalace hub `http://127.0.0.1:8765/healthz` and Pi `http://192.168.1.235:8870/`. Grok Bot is not that `_http` call. `load_probes` calls `_grok_bot_probe()`, which calls `hosting.probe_grok_bot`. That calls `probe_url` / `http_get` with timeout 5, then `grok_bot_process_running` (`tasklist`, timeout 8). `_grok_bot_probe` then calls `_bot_running` (`tasklist`, timeout 8). `load_probes` also calls `load_source_bus`. `dump` and `launch` call `live_snapshot()` before `overview_systems()` is required. `pages` and system `inspect` / `switch` already skip that snapshot.
+2. A plain `dump` and a window open run live HTTP probes before path presence is needed. `live.load_probes` calls `_http` (timeout 4) for MemPalace hub `http://127.0.0.1:8765/healthz`, and `_http_first` tries each Pi service (Pi `8870`, butler `8880`, voice `8000`) on the 3 Pi hosts in order: `100.83.70.107`, `192.168.50.235`, `192.168.1.235`. When no host answers, that is 1 + 3 x 3 = 10 `_http` calls. Grok Bot is not that `_http` call. `load_probes` calls `_grok_bot_probe()`, which calls `hosting.probe_grok_bot`. That calls `probe_url` / `http_get` with timeout 5, then `grok_bot_process_running` (`tasklist`, timeout 8). `_grok_bot_probe` then calls `_bot_running` (`tasklist`, timeout 8). `load_probes` also calls `load_source_bus`. `dump` and `launch` call `live_snapshot()` before `overview_systems()` is required. `pages` and system `inspect` / `switch` already skip that snapshot.
 3. `screenshot` draws the giant-tree graphic rather than the systems overview. `capture.capture_world` always calls `layout_tree` on the giant tree.
 4. The system id `orchestrator` is the same string as the stack probe id `orchestrator`. The local `probe_meta` tuple inside `build_world` uses that id, `live.load_probes` uses that key, and `select_entity` returns the system detail first, so a click on the probe row opens the system.
 5. The default layout is the live-diagrams giant tree, so a plain `dump` is not the systems overview. The same default makes bare `launch` open Live diagrams. The system rows exist on the payload, and they are on screen only after the user switches to Overview.
@@ -97,7 +100,7 @@ Measured target: `C:\Python314\pythonw.exe`. Arguments: `"C:\Users\Irika\.grok\s
 - Do not host this UI on the Pi. The Pi device row stays a path-presence system. Pi LAN health stays a probe field.
 - Do not copy hub, Pi, or Grok Bot `ok` into `systems[].presence`.
 - Do not start or mutate Silvia, the money-loop, source-bus, dual-boot, Steam, or any other system while probing. Reads are `Path.exists`, catalog JSON, and the existing HTTP health helpers.
-- Keep the seven page titles and the 24 inventory ids and display names.
+- Keep the thirteen page titles and the 24 inventory ids and display names.
 - Keep `DEFAULT_LAYOUT_ID` equal to `live-diagrams-giant-tree`.
 
 ## Changes
@@ -146,11 +149,11 @@ When `--page` is empty, the JSON `page` is `overview`. `redirect` stays false. T
 
 ### CLI `pages` — keep
 
-Keep `pages_payload`: seven pages, `redirect` false, and one navigation target per system id (`inspect`, target equals the id). No new page ids.
+Keep `pages_payload`: thirteen pages, `redirect` false, and one navigation target per system id (`inspect`, target equals the id). No new page ids.
 
 ### CLI `switch` — keep
 
-Keep the system-id short-circuit and `switch_page` for the seven page ids. An unknown page id still raises. System switch still returns title, path, presence, and purpose, and still does not call `live_snapshot`.
+Keep the system-id short-circuit and `switch_page` for the thirteen page ids. An unknown page id still raises. System switch still returns title, path, presence, and purpose, and still does not call `live_snapshot`.
 
 ### CLI `inspect` — improvement
 
@@ -184,7 +187,7 @@ Do not edit `C:\Users\Irika\OneDrive\Desktop\Silvia Dashboard.lnk`. After bare `
 
 7. In `capture.py`, add `render_systems_png(systems, path)` that draws each display name and presence word and returns `labels`. `screenshot` with no `--page`, or with overview, calls it. `screenshot --page live-diagrams` still calls `capture_world`. Check: the returned labels include every inventory display name; the PNG file size is greater than 0; a live-diagrams screenshot result still has `graphic` true.
 
-8. Run the existing pytest suite twice. Update a test only when it required bare `dump` to select Live diagrams or the probe entity id to be the string `orchestrator`. Do not weaken `tests/test_systems.py`. Check: both suite runs exit 0. Then run `pages`, `inspect --id silvia`, `inspect --id orchestrator`, and `inspect --id probe.orchestrator` from fresh processes. Read the Desktop shortcut with `WScript.Shell` and confirm the target and arguments are unchanged.
+8. Run the existing pytest suite twice. Update a test only when it required bare `dump` to select Live diagrams or the probe entity id to be the string `orchestrator`. The shipped surface is the thirteen pages above, including Family Pack, Files, and Projects, and the health probes use the 3-host Pi fallback, so a test that pinned the ten earlier pages or 4 `_http` calls follows the shipped behavior. Do not weaken `tests/test_systems.py`. Check: both suite runs exit 0. Then run `pages`, `inspect --id silvia`, `inspect --id orchestrator`, and `inspect --id probe.orchestrator` from fresh processes. Read the Desktop shortcut with `WScript.Shell` and confirm the target and arguments are unchanged.
 
 ## Deferred
 

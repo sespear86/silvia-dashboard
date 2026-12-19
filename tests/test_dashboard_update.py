@@ -206,6 +206,10 @@ def test_a_client_applies_the_served_file(tmp_path: Path, monkeypatch: pytest.Mo
         port = server.server_address[1]
         url = f"http://127.0.0.1:{port}/dashboard-update/manifest.json"
         (local / "update-source.json").write_text(json.dumps({"manifest_url": url}), encoding="utf-8")
+        # The client tries the Pi addresses before the saved one. Point them at this
+        # test server so the check does not read the live Pi manifest.
+        monkeypatch.setattr(dashboard_update, "DEFAULT_MANIFEST_URL", url)
+        monkeypatch.setattr(dashboard_update, "PI_FUNNEL_MANIFEST_URL", url)
         checked = dashboard_update.check_for_update(local)
         assert checked["available"] is True
         assert checked["files"] == ["app.py"]
